@@ -391,7 +391,7 @@ export async function fetchVideoStream(
           category: existingMeta?.category || 'Технологии',
           description: data.isDirectStream
             ? `Прямой поток YouTube (${extractedId}) без рекламы со SponsorBlock.`
-            : `Воспроизведение выбранного видео YouTube (${extractedId}) с разметкой SponsorBlock. Для чистого MP4-потока подключите FastAPI + yt-dlp в API_CONFIG.BACKEND_URL.`,
+            : `Воспроизведение выбранного видео YouTube (${extractedId}) с автоматическим пропуском интеграций SponsorBlock.`,
         };
       }
     }
@@ -488,7 +488,7 @@ export async function fetchVideoStream(
     streamUrl: '',
     isFallbackStream: true,
     category: existingMeta?.category || 'Технологии',
-    description: `Воспроизведение выбранного видео YouTube (${extractedId}) с автопропуском сегментов SponsorBlock из sponsor.ajay.app. Для прямого MP4-потока без YouTube-плеера подключите сервер yt-dlp в API_CONFIG.BACKEND_URL.`,
+    description: `Воспроизведение выбранного видео YouTube (${extractedId}) с автопропуском сегментов SponsorBlock из базы sponsor.ajay.app.`,
   };
 }
 

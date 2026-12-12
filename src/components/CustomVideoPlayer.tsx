@@ -106,10 +106,16 @@ interface YouTubeApiNamespace {
   };
 }
 
+interface DocumentPictureInPictureApi {
+  window: Window | null;
+  requestWindow: (options?: { width?: number; height?: number }) => Promise<Window>;
+}
+
 declare global {
   interface Window {
     YT?: YouTubeApiNamespace;
     onYouTubeIframeAPIReady?: () => void;
+    documentPictureInPicture?: DocumentPictureInPictureApi;
   }
 }
 
@@ -239,6 +245,8 @@ export function CustomVideoPlayer({
   const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
   const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
   const [pipError, setPipError] = useState<string | null>(null);
+  const [pipHelperVisible, setPipHelperVisible] = useState(false);
+  const pipWindowRef = useRef<Window | null>(null);
   const [activeStreamUrl, setActiveStreamUrl] = useState<string | null>(null);
   const [streamNotice, setStreamNotice] = useState<string | null>(null);
   const hasStreamLoadedRef = useRef<boolean>(false);
@@ -311,7 +319,7 @@ export function CustomVideoPlayer({
         setIsBuffering(true);
         setShowControls(true);
         setStreamNotice(
-          'Прямой MP4-поток YouTube недоступен без сервера yt-dlp — запущен встроенный плеер выбранного ролика со SponsorBlock.'
+          'Запущен встроенный плеер для выбранного ролика со SponsorBlock.'
         );
         return;
       }
@@ -327,9 +335,7 @@ export function CustomVideoPlayer({
       } else {
         setPlayerEngine('youtube');
         setActiveStreamUrl(null);
-        setStreamNotice(
-          'Резервный MP4 недоступен — переключено на воспроизведение оригинального YouTube ID.'
-        );
+        setStreamNotice(null);
       }
       setIsBuffering(false);
       setIsPlaying(false);
@@ -351,6 +357,15 @@ export function CustomVideoPlayer({
     setSkipToast(null);
     setOpenMenu(null);
     setPipError(null);
+    setPipHelperVisible(false);
+    if (pipWindowRef.current && !pipWindowRef.current.closed) {
+      try {
+        pipWindowRef.current.close();
+      } catch {
+        // ignore
+      }
+      pipWindowRef.current = null;
+    }
     setStreamNotice(null);
     setIsPseudoFullscreen(false);
     setHasStartedYt(false);
@@ -378,9 +393,7 @@ export function CustomVideoPlayer({
       setPlayerEngine('youtube');
       setActiveStreamUrl(null);
       setIsBuffering(true);
-      setStreamNotice(
-        'Загружено выбранное видео YouTube со SponsorBlock. Для чистого MP4-потока подключите FastAPI + yt-dlp в API_CONFIG.BACKEND_URL.'
-      );
+      setStreamNotice(null);
     }
 
     fetchSponsorSegments(video.videoId, video.duration).then((res) => {
@@ -674,7 +687,7 @@ export function CustomVideoPlayer({
               setIsPlaying(false);
               setShowControls(true);
               setStreamNotice(
-                `Владелец видео ограничил встроенное воспроизведение (код ${event.data}). Для просмотра таких роликов подключите свой сервер yt-dlp в API_CONFIG.BACKEND_URL.`
+                `Владелец видео ограничил встроенное воспроизведение (код ${event.data}). Вы можете открыть его напрямую на YouTube.`
               );
             },
           },
@@ -707,7 +720,7 @@ export function CustomVideoPlayer({
         setIsBuffering(false);
         setShowControls(true);
         setStreamNotice(
-          'Не удалось загрузить модуль плеера YouTube. Проверьте соединение или подключите сервер yt-dlp.'
+          'Не удалось загрузить плеер YouTube. Проверьте соединение с интернетом.'
         );
       });
 
@@ -873,20 +886,82 @@ export function CustomVideoPlayer({
   };
 
   const handlePictureInPicture = async () => {
-    if (playerEngine === 'youtube') {
-      setPipError(
-        'Системное окно поверх приложений (PiP) работает только для прямого MP4-потока (через yt-dlp) и в браузере Safari/Chrome. Вы можете свернуть плеер внутри ClearStream или открыть ролик в браузере ниже.'
-      );
+    if (!video) return;
+    setPipError(null);
+    setPipHelperVisible(false);
+
+    // 1. Toggle Document Picture-in-Picture if already open
+    if (pipWindowRef.current && !pipWindowRef.current.closed) {
+      try {
+        pipWindowRef.current.close();
+      } catch {
+        // ignore
+      }
+      pipWindowRef.current = null;
+      triggerHaptic('light');
       return;
     }
+
+    // 2. YouTube IFrame Engine: use Document Picture-in-Picture API when available (Chrome/Edge/Chromium)
+    if (playerEngine === 'youtube') {
+      const docPip = window.documentPictureInPicture;
+      if (docPip && typeof docPip.requestWindow === 'function') {
+        try {
+          const pipWin = await docPip.requestWindow({ width: 384, height: 216 });
+          pipWindowRef.current = pipWin;
+          pipWin.document.body.style.margin = '0';
+          pipWin.document.body.style.background = '#000';
+          pipWin.document.body.style.overflow = 'hidden';
+
+          const iframe = pipWin.document.createElement('iframe');
+          const startSec = Math.max(0, Math.floor(ytPlayerRef.current?.getCurrentTime?.() || currentTime));
+          iframe.src = `https://www.youtube.com/embed/${encodeURIComponent(
+            video.videoId
+          )}?autoplay=1&start=${startSec}&playsinline=1&rel=0&modestbranding=1`;
+          iframe.style.width = '100%';
+          iframe.style.height = '100%';
+          iframe.style.border = '0';
+          iframe.allow = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
+          iframe.allowFullscreen = true;
+          pipWin.document.body.appendChild(iframe);
+
+          try {
+            ytPlayerRef.current?.pauseVideo();
+          } catch {
+            // ignore
+          }
+
+          pipWin.addEventListener('pagehide', () => {
+            pipWindowRef.current = null;
+          });
+          triggerHaptic('light');
+          return;
+        } catch {
+          // Fall through to mobile helper
+        }
+      }
+
+      // Mobile browsers (iOS Safari / Android Chrome / Telegram WebView) block JS PiP on cross-origin iframes.
+      // Show friendly 1-tap actions instead of a technical error.
+      setIsPseudoFullscreen(false);
+      requestTelegramFullscreen(false);
+      setPipHelperVisible(true);
+      triggerHaptic('light');
+      return;
+    }
+
+    // 3. Direct HTML5 MP4 Engine: ensure video is playing first, then enter native PiP
     const el = videoRef.current as (HTMLVideoElement & {
       webkitSupportsPresentationMode?: (mode: string) => boolean;
       webkitSetPresentationMode?: (mode: string) => void;
       webkitPresentationMode?: string;
     }) | null;
     if (!el) return;
-    setPipError(null);
+
     try {
+      if (el.paused) {
+        await el.play();
+      }
       if (document.pictureInPictureElement) {
         await document.exitPictureInPicture();
       } else if ('requestPictureInPicture' in el && typeof el.requestPictureInPicture === 'function') {
@@ -900,15 +975,13 @@ export function CustomVideoPlayer({
           el.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture'
         );
       } else {
-        setPipError(
-          'Встроенный браузер Telegram ограничивает системное окно PiP поверх других приложений. Откройте видео в Safari/Chrome кнопкой ниже.'
-        );
+        setIsPseudoFullscreen(false);
+        setPipHelperVisible(true);
       }
       triggerHaptic('light');
     } catch {
-      setPipError(
-        'Запустите видео или откройте его во внешнем браузере (кнопка ниже), чтобы использовать системный режим PiP.'
-      );
+      setIsPseudoFullscreen(false);
+      setPipHelperVisible(true);
     }
   };
 
@@ -1711,6 +1784,62 @@ export function CustomVideoPlayer({
             {pipError && (
               <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 px-3 py-2 text-xs text-amber-200 leading-relaxed">
                 {pipError}
+              </div>
+            )}
+
+            {pipHelperVisible && (
+              <div className="rounded-2xl bg-[#151A24] border border-cyan-400/30 p-3 space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="text-xs text-slate-200 leading-relaxed">
+                    Мобильный браузер не позволяет свернуть встроенный плеер YouTube поверх других приложений. Выберите удобный вариант:
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setPipHelperVisible(false)}
+                    aria-label="Скрыть подсказку PiP"
+                    className="text-slate-400 hover:text-white p-1"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPipHelperVisible(false);
+                      onMinimizeChange(true);
+                      triggerHaptic('light');
+                    }}
+                    className="min-h-[36px] px-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors"
+                  >
+                    Мини-плеер ClearStream
+                  </button>
+                  <a
+                    href={`https://m.youtube.com/watch?v=${encodeURIComponent(
+                      video.videoId
+                    )}&t=${Math.floor(currentTime)}s`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => {
+                      if (playerEngine === 'youtube') {
+                        ytPlayerRef.current?.pauseVideo();
+                      } else {
+                        videoRef.current?.pause();
+                      }
+                      const ytUrl = `https://m.youtube.com/watch?v=${encodeURIComponent(
+                        video.videoId
+                      )}&t=${Math.floor(currentTime)}s`;
+                      if (openInExternalBrowser(ytUrl)) {
+                        e.preventDefault();
+                      }
+                      triggerHaptic('light');
+                    }}
+                    className="min-h-[36px] px-3 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-cyan-300 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>Открыть на YouTube (для PiP)</span>
+                  </a>
+                </div>
               </div>
             )}
 
