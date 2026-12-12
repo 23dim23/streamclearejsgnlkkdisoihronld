@@ -18,6 +18,7 @@ interface TelegramWebAppInstance {
     };
   };
   colorScheme?: 'light' | 'dark';
+  isFullscreen?: boolean;
   themeParams?: {
     bg_color?: string;
     secondary_bg_color?: string;
@@ -26,6 +27,11 @@ interface TelegramWebAppInstance {
   };
   ready?: () => void;
   expand?: () => void;
+  requestFullscreen?: () => void;
+  exitFullscreen?: () => void;
+  lockOrientation?: () => void;
+  unlockOrientation?: () => void;
+  openLink?: (url: string, options?: { try_instant_view?: boolean }) => void;
   setHeaderColor?: (color: string) => void;
   setBackgroundColor?: (color: string) => void;
   HapticFeedback?: {
@@ -57,6 +63,39 @@ export function initTelegramWebApp(): { colorScheme: 'light' | 'dark' } {
     }
   }
   return { colorScheme: 'dark' };
+}
+
+export function requestTelegramFullscreen(enter: boolean): boolean {
+  const tg = window.Telegram?.WebApp;
+  if (!tg) return false;
+  try {
+    if (enter) {
+      tg.expand?.();
+      if (typeof tg.requestFullscreen === 'function') {
+        tg.requestFullscreen();
+        return true;
+      }
+    } else if (typeof tg.exitFullscreen === 'function') {
+      tg.exitFullscreen();
+      return true;
+    }
+  } catch {
+    // Ignore if Telegram client version < 8.0
+  }
+  return false;
+}
+
+export function openInExternalBrowser(url: string): boolean {
+  const tg = window.Telegram?.WebApp;
+  if (tg && typeof tg.openLink === 'function') {
+    try {
+      tg.openLink(url);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function getTelegramUser(): TelegramUser {

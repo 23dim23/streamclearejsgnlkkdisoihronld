@@ -3,6 +3,7 @@ export { API_CONFIG } from './config/api';
 import { useEffect, useMemo, useState } from 'react';
 import { Bookmark, Cloud, Crown, Home, Settings, Tv } from 'lucide-react';
 import { DEMO_VIDEOS } from './data/mockVideos';
+import { fetchVideoStream } from './services/videoService';
 import { useUserProfile } from './hooks/useUserProfile';
 import { ProPlanId, TabId, VideoItem } from './types/app';
 import {
@@ -58,6 +59,21 @@ function ClearStreamApp() {
 
   useEffect(() => {
     initTelegramWebApp();
+
+    const params = new URLSearchParams(window.location.search);
+    const vParam = params.get('v');
+    const tParam = Number(params.get('t') || 0);
+    if (vParam) {
+      fetchVideoStream(vParam)
+        .then((resolved) => {
+          setPlayerInitialTime(Number.isFinite(tParam) && tParam > 0 ? tParam : 0);
+          setActiveVideo(resolved);
+          setIsPlayerMinimized(false);
+        })
+        .catch(() => {
+          // ignore invalid deep-link id
+        });
+    }
   }, []);
 
   const allKnownVideos = useMemo(() => {

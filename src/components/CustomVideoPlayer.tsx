@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bookmark,
   ChevronDown,
+  ExternalLink,
   FastForward,
   Loader2,
   Maximize2,
@@ -32,7 +33,11 @@ import {
   formatDuration,
   pickFallbackStream,
 } from '../services/videoService';
-import { triggerHaptic } from '../utils/telegram';
+import {
+  openInExternalBrowser,
+  requestTelegramFullscreen,
+  triggerHaptic,
+} from '../utils/telegram';
 
 interface CustomVideoPlayerProps {
   video: VideoItem | null;
@@ -223,7 +228,9 @@ export function CustomVideoPlayer({
   const [quality, setQuality] = useState<PlaybackQuality>('1080p');
   const [showControls, setShowControls] = useState(true);
   const [openMenu, setOpenMenu] = useState<'speed' | 'quality' | null>(null);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
+  const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
   const [pipError, setPipError] = useState<string | null>(null);
   const [activeStreamUrl, setActiveStreamUrl] = useState<string | null>(null);
   const [streamNotice, setStreamNotice] = useState<string | null>(null);
@@ -331,6 +338,7 @@ export function CustomVideoPlayer({
     setOpenMenu(null);
     setPipError(null);
     setStreamNotice(null);
+    setIsPseudoFullscreen(false);
     setHasStartedYt(false);
     setIsPlaying(false);
     setCurrentTime(initialTime || 0);
@@ -390,13 +398,18 @@ export function CustomVideoPlayer({
     isKnownOpenStream,
   ]);
 
-  // Listen to fullscreen changes
+  // Listen to native fullscreen changes (standard + WebKit)
   useEffect(() => {
     const handleFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      setIsNativeFullscreen(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement));
     };
     document.addEventListener('fullscreenchange', handleFsChange);
-    return () => document.removeEventListener('fullscreenchange', handleFsChange);
+    document.addEventListener('webkitfullscreenchange', handleFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFsChange);
+      document.removeEventListener('webkitfullscreenchange', handleFsChange);
+    };
   }, []);
 
   // Auto-hide controls while playing
@@ -830,45 +843,107 @@ export function CustomVideoPlayer({
 
   const handlePictureInPicture = async () => {
     if (playerEngine === 'youtube') {
-      setPipError('Режим PiP доступен при прямом MP4-потоке (через сервер yt-dlp).');
+      setPipError(
+        'Системное окно поверх приложений (PiP) работает только для прямого MP4-потока (через yt-dlp) и в браузере Safari/Chrome. Вы можете свернуть плеер внутри ClearStream или открыть ролик в браузере ниже.'
+      );
       return;
     }
-    const el = videoRef.current;
+    const el = videoRef.current as (HTMLVideoElement & {
+      webkitSupportsPresentationMode?: (mode: string) => boolean;
+      webkitSetPresentationMode?: (mode: string) => void;
+      webkitPresentationMode?: string;
+    }) | null;
     if (!el) return;
     setPipError(null);
     try {
       if (document.pictureInPictureElement) {
         await document.exitPictureInPicture();
-      } else if ('requestPictureInPicture' in el) {
+      } else if ('requestPictureInPicture' in el && typeof el.requestPictureInPicture === 'function') {
         await el.requestPictureInPicture();
+      } else if (
+        typeof el.webkitSupportsPresentationMode === 'function' &&
+        el.webkitSupportsPresentationMode('picture-in-picture') &&
+        typeof el.webkitSetPresentationMode === 'function'
+      ) {
+        el.webkitSetPresentationMode(
+          el.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture'
+        );
       } else {
-        setPipError('Картинка в картинке не поддерживается этим браузером.');
+        setPipError(
+          'Встроенный браузер Telegram ограничивает системное окно PiP поверх других приложений. Откройте видео в Safari/Chrome кнопкой ниже.'
+        );
       }
       triggerHaptic('light');
     } catch {
-      setPipError('Запустите видео, чтобы активировать режим PiP.');
+      setPipError(
+        'Запустите видео или откройте его во внешнем браузере (кнопка ниже), чтобы использовать системный режим PiP.'
+      );
     }
   };
 
   const handleFullscreen = async () => {
-    const container = playerShellRef.current;
+    const container = playerShellRef.current as (HTMLDivElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    }) | null;
     const el = videoRef.current as (HTMLVideoElement & {
       webkitEnterFullscreen?: () => void;
+      webkitExitFullscreen?: () => void;
     }) | null;
     if (!container) return;
 
-    try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      } else if (container.requestFullscreen) {
-        await container.requestFullscreen();
-      } else if (el?.webkitEnterFullscreen) {
-        el.webkitEnterFullscreen();
+    if (isFullscreen) {
+      setIsPseudoFullscreen(false);
+      requestTelegramFullscreen(false);
+      try {
+        const doc = document as Document & { webkitExitFullscreen?: () => Promise<void> | void };
+        if (document.fullscreenElement) {
+          await document.exitFullscreen();
+        } else if (doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen();
+        } else if (el?.webkitExitFullscreen) {
+          el.webkitExitFullscreen();
+        }
+        (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.();
+      } catch {
+        // ignore
       }
       triggerHaptic('light');
-    } catch {
-      // Ignore fullscreen rejection
+      return;
     }
+
+    // 1. Expand Telegram Mini App into native fullscreen if supported (Bot API 8.0+)
+    requestTelegramFullscreen(true);
+
+    // 2. Try standard / WebKit container fullscreen (desktop & Android Chrome)
+    let enteredNative = false;
+    try {
+      if (container.requestFullscreen) {
+        await container.requestFullscreen();
+        enteredNative = Boolean(document.fullscreenElement);
+      } else if (container.webkitRequestFullscreen) {
+        await container.webkitRequestFullscreen();
+        enteredNative = true;
+      }
+    } catch {
+      enteredNative = false;
+    }
+
+    // 3. Universal mobile fallback (iOS Safari & Telegram WebView): expand player to 100% viewport with SponsorBlock overlay
+    if (!enteredNative) {
+      setIsPseudoFullscreen(true);
+    }
+
+    // 4. Attempt landscape lock where supported
+    try {
+      const orientation = screen.orientation as {
+        lock?: (mode: string) => Promise<void>;
+      } | undefined;
+      await orientation?.lock?.('landscape');
+    } catch {
+      // ignore if orientation lock is disallowed
+    }
+
+    triggerHaptic('light');
   };
 
   const seekFromClientX = (clientX: number) => {
@@ -942,8 +1017,57 @@ export function CustomVideoPlayer({
         videoRef.current.pause();
       }
     }
+    setIsPseudoFullscreen(false);
+    requestTelegramFullscreen(false);
     onClose();
   };
+
+  // Register OS Media Session metadata & lock-screen / notification controls
+  useEffect(() => {
+    if (!video || typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
+      return;
+    }
+    try {
+      if ('MediaMetadata' in window) {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: video.title,
+          artist: video.channelName,
+          album: 'ClearStream',
+          artwork: video.thumbnail
+            ? [{ src: video.thumbnail, sizes: '512x512', type: 'image/jpeg' }]
+            : [],
+        });
+      }
+      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+      navigator.mediaSession.setActionHandler('play', () => {
+        if (playerEngine === 'youtube') {
+          ytPlayerRef.current?.playVideo();
+        } else {
+          videoRef.current?.play().catch(() => {});
+        }
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        if (playerEngine === 'youtube') {
+          ytPlayerRef.current?.pauseVideo();
+        } else {
+          videoRef.current?.pause();
+        }
+      });
+      navigator.mediaSession.setActionHandler('seekbackward', (details) => {
+        seekBy(-(details.seekOffset || 10));
+      });
+      navigator.mediaSession.setActionHandler('seekforward', (details) => {
+        seekBy(details.seekOffset || 10);
+      });
+      navigator.mediaSession.setActionHandler('seekto', (details) => {
+        if (typeof details.seekTime === 'number') {
+          seekUnified(details.seekTime);
+        }
+      });
+    } catch {
+      // Ignore unsupported MediaSession handlers
+    }
+  }, [video, isPlaying, playerEngine, seekBy, seekUnified]);
 
   if (!video) return null;
 
@@ -951,12 +1075,18 @@ export function CustomVideoPlayer({
   const progressPercent = Math.min(100, Math.max(0, (currentTime / effectiveDuration) * 100));
   const bufferedPercent = Math.min(100, Math.max(0, (bufferedEnd / effectiveDuration) * 100));
   const allowFirstIframeTap = playerEngine === 'youtube' && !hasStartedYt && !isPlaying;
+  const externalBrowserUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/?v=${encodeURIComponent(video.videoId)}&t=${Math.floor(currentTime)}`
+      : `https://www.youtube.com/watch?v=${encodeURIComponent(video.videoId)}`;
 
   return (
     <div
       className={
         isMinimized
           ? 'fixed bottom-[68px] left-1/2 -translate-x-1/2 z-40 w-[calc(100%-16px)] max-w-[464px]'
+          : isPseudoFullscreen
+          ? 'fixed inset-0 z-[100] flex justify-center bg-black'
           : 'fixed inset-0 z-50 flex justify-center bg-[#0B0E14]/95 backdrop-blur-md'
       }
     >
@@ -964,15 +1094,19 @@ export function CustomVideoPlayer({
         className={
           isMinimized
             ? 'w-full rounded-2xl bg-[#151A24]/95 backdrop-blur-xl border border-white/[0.1] shadow-2xl overflow-hidden flex items-center gap-2.5 p-2'
+            : isPseudoFullscreen
+            ? 'w-full h-full flex flex-col justify-center bg-black overflow-hidden'
             : 'w-full max-w-[480px] h-full flex flex-col bg-[#0B0E14] border-x border-white/[0.06] overflow-y-auto no-scrollbar'
         }
       >
-        {/* Top bar (full mode only) */}
-        {!isMinimized && (
+        {/* Top bar (full mode only, hidden in pseudo-fullscreen) */}
+        {!isMinimized && !isPseudoFullscreen && (
           <div className="flex items-center justify-between px-3 py-2 border-b border-white/[0.06] bg-[#0B0E14]/90 backdrop-blur-md sticky top-0 z-20">
             <button
               type="button"
               onClick={() => {
+                setIsPseudoFullscreen(false);
+                requestTelegramFullscreen(false);
                 onMinimizeChange(true);
                 triggerHaptic('light');
               }}
@@ -1008,6 +1142,8 @@ export function CustomVideoPlayer({
           className={
             isMinimized
               ? 'relative w-24 aspect-video rounded-xl overflow-hidden bg-black shrink-0 cursor-pointer'
+              : isPseudoFullscreen
+              ? 'relative w-full h-full bg-black shrink-0 select-none overflow-hidden flex items-center justify-center'
               : 'relative w-full aspect-video bg-black shrink-0 select-none overflow-hidden'
           }
           onClick={isMinimized ? () => onMinimizeChange(false) : undefined}
@@ -1400,7 +1536,7 @@ export function CustomVideoPlayer({
         )}
 
         {/* Full Player Details & SponsorBlock Segment Breakdown */}
-        {!isMinimized && (
+        {!isMinimized && !isPseudoFullscreen && (
           <div className="p-4 space-y-4 pb-8">
             {streamNotice && (
               <div className="rounded-xl bg-blue-500/10 border border-blue-400/25 px-3 py-2 text-xs text-blue-200 leading-relaxed">
@@ -1409,7 +1545,7 @@ export function CustomVideoPlayer({
             )}
 
             {pipError && (
-              <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 px-3 py-2 text-xs text-amber-200">
+              <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 px-3 py-2 text-xs text-amber-200 leading-relaxed">
                 {pipError}
               </div>
             )}
@@ -1428,65 +1564,93 @@ export function CustomVideoPlayer({
             </div>
 
             {/* Channel & Actions Row */}
-            <div className="flex items-center justify-between gap-2.5 rounded-2xl bg-[#151A24] border border-white/[0.06] p-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div
-                  className="h-10 w-10 rounded-full shrink-0 flex items-center justify-center text-xs font-bold text-white"
-                  style={{ backgroundColor: video.channelAccent || '#3B82F6' }}
-                >
-                  {video.channelAvatar}
+            <div className="rounded-2xl bg-[#151A24] border border-white/[0.06] p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className="h-10 w-10 rounded-full shrink-0 flex items-center justify-center text-xs font-bold text-white"
+                    style={{ backgroundColor: video.channelAccent || '#3B82F6' }}
+                  >
+                    {video.channelAvatar}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-slate-100 truncate">
+                      {video.channelName}
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      Без рекламы и трекеров
+                    </p>
+                  </div>
                 </div>
-                <div className="min-w-0">
-                  <p className="text-sm font-semibold text-slate-100 truncate">
-                    {video.channelName}
-                  </p>
-                  <p className="text-[11px] text-slate-400">
-                    Без рекламы и трекеров
-                  </p>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleSave(video);
+                      triggerHaptic('light');
+                    }}
+                    className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-colors ${
+                      isSaved
+                        ? 'bg-blue-500/15 border-blue-400/40 text-blue-300'
+                        : 'bg-white/[0.04] border-white/[0.08] text-slate-200 hover:bg-white/[0.08]'
+                    }`}
+                  >
+                    <Bookmark className={`h-3.5 w-3.5 ${isSaved ? 'fill-current' : ''}`} />
+                    <span>{isSaved ? 'Сохранено' : 'Сохранить'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleSubscribe(video);
+                      triggerHaptic('light');
+                    }}
+                    className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                      isSubscribed
+                        ? 'bg-white/[0.08] text-slate-200'
+                        : 'bg-blue-600 hover:bg-blue-500 text-white'
+                    }`}
+                  >
+                    {isSubscribed ? (
+                      <>
+                        <UserCheck className="h-3.5 w-3.5 text-cyan-400" />
+                        <span>В подписках</span>
+                      </>
+                    ) : (
+                      <>
+                        <UserPlus className="h-3.5 w-3.5" />
+                        <span>Подписаться</span>
+                      </>
+                    )}
+                  </button>
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onToggleSave(video);
+              <div className="pt-2 border-t border-white/[0.05] flex items-center justify-between gap-2">
+                <a
+                  href={externalBrowserUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => {
+                    if (playerEngine === 'youtube') {
+                      ytPlayerRef.current?.pauseVideo();
+                    } else {
+                      videoRef.current?.pause();
+                    }
+                    if (openInExternalBrowser(externalBrowserUrl)) {
+                      e.preventDefault();
+                    }
                     triggerHaptic('light');
                   }}
-                  className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-colors ${
-                    isSaved
-                      ? 'bg-blue-500/15 border-blue-400/40 text-blue-300'
-                      : 'bg-white/[0.04] border-white/[0.08] text-slate-200 hover:bg-white/[0.08]'
-                  }`}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] px-2.5 py-1.5 text-[11px] font-medium text-cyan-300 transition-colors"
                 >
-                  <Bookmark className={`h-3.5 w-3.5 ${isSaved ? 'fill-current' : ''}`} />
-                  <span>{isSaved ? 'Сохранено' : 'Сохранить'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    onToggleSubscribe(video);
-                    triggerHaptic('light');
-                  }}
-                  className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
-                    isSubscribed
-                      ? 'bg-white/[0.08] text-slate-200'
-                      : 'bg-blue-600 hover:bg-blue-500 text-white'
-                  }`}
-                >
-                  {isSubscribed ? (
-                    <>
-                      <UserCheck className="h-3.5 w-3.5 text-cyan-400" />
-                      <span>В подписках</span>
-                    </>
-                  ) : (
-                    <>
-                      <UserPlus className="h-3.5 w-3.5" />
-                      <span>Подписаться</span>
-                    </>
-                  )}
-                </button>
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                  <span>Открыть в браузере (для PiP и фона)</span>
+                </a>
+                <span className="text-[10px] text-slate-500 text-right">
+                  {playerEngine === 'html5' ? 'Прямой поток' : 'YouTube плеер'}
+                </span>
               </div>
             </div>
 
