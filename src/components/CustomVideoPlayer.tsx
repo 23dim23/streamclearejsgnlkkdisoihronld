@@ -1,0 +1,1030 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Bookmark,
+  ChevronDown,
+  FastForward,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Pause,
+  PictureInPicture2,
+  Play,
+  RotateCcw,
+  ShieldCheck,
+  UserCheck,
+  UserPlus,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import {
+  PlaybackQuality,
+  PlaybackSpeed,
+  SponsorBlockSettings,
+  SponsorCategory,
+  SponsorSegment,
+  VideoItem,
+} from '../types/app';
+import { fetchSponsorSegments, formatDuration } from '../services/videoService';
+import { triggerHaptic } from '../utils/telegram';
+
+interface CustomVideoPlayerProps {
+  video: VideoItem | null;
+  initialTime?: number;
+  isMinimized: boolean;
+  sponsorSettings: SponsorBlockSettings;
+  isSaved: boolean;
+  isSubscribed: boolean;
+  onMinimizeChange: (minimized: boolean) => void;
+  onClose: () => void;
+  onToggleSave: (video: VideoItem) => void;
+  onToggleSubscribe: (video: VideoItem) => void;
+  onSkipSegment: (durationSeconds: number) => void;
+  onProgressUpdate: (video: VideoItem, currentTime: number, duration: number) => void;
+}
+
+interface SkipToastState {
+  segment: SponsorSegment;
+  label: string;
+}
+
+const SPEED_OPTIONS: PlaybackSpeed[] = [1, 1.25, 1.5, 2];
+const QUALITY_OPTIONS: PlaybackQuality[] = ['1080p', '720p', '480p'];
+
+const CATEGORY_META: Record<
+  SponsorCategory,
+  { label: string; colorClass: string; badgeText: string }
+> = {
+  sponsor: {
+    label: 'Спонсорская вставка',
+    colorClass: 'bg-yellow-400',
+    badgeText: 'text-yellow-300',
+  },
+  selfpromo: {
+    label: 'Самореклама',
+    colorClass: 'bg-purple-500',
+    badgeText: 'text-purple-300',
+  },
+  interaction: {
+    label: 'Призыв к действию',
+    colorClass: 'bg-cyan-400',
+    badgeText: 'text-cyan-300',
+  },
+  intro: {
+    label: 'Заставка',
+    colorClass: 'bg-sky-400',
+    badgeText: 'text-sky-300',
+  },
+  outro: {
+    label: 'Титры',
+    colorClass: 'bg-sky-400',
+    badgeText: 'text-sky-300',
+  },
+};
+
+export function CustomVideoPlayer({
+  video,
+  initialTime = 0,
+  isMinimized,
+  sponsorSettings,
+  isSaved,
+  isSubscribed,
+  onMinimizeChange,
+  onClose,
+  onToggleSave,
+  onToggleSubscribe,
+  onSkipSegment,
+  onProgressUpdate,
+}: CustomVideoPlayerProps) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const playerShellRef = useRef<HTMLDivElement | null>(null);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(true);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [bufferedEnd, setBufferedEnd] = useState(0);
+  const [isMuted, setIsMuted] = useState(false);
+  const [playbackSpeed, setPlaybackSpeed] = useState<PlaybackSpeed>(1);
+  const [quality, setQuality] = useState<PlaybackQuality>('1080p');
+  const [showControls, setShowControls] = useState(true);
+  const [openMenu, setOpenMenu] = useState<'speed' | 'quality' | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [pipError, setPipError] = useState<string | null>(null);
+
+  const [segments, setSegments] = useState<SponsorSegment[]>([]);
+  const [segmentsSource, setSegmentsSource] = useState<'api' | 'fallback'>('api');
+  const [loadingSegments, setLoadingSegments] = useState(false);
+
+  const [skipToast, setSkipToast] = useState<SkipToastState | null>(null);
+  const [seekFeedback, setSeekFeedback] = useState<{
+    side: 'left' | 'right';
+    key: number;
+  } | null>(null);
+
+  const ignoredSegmentsRef = useRef<Set<string>>(new Set());
+  const countedSegmentsRef = useRef<Set<string>>(new Set());
+  const toastTimerRef = useRef<number | null>(null);
+  const controlsTimerRef = useRef<number | null>(null);
+  const tapTimerRef = useRef<number | null>(null);
+  const lastTapRef = useRef<{ time: number; side: 'left' | 'right' } | null>(null);
+  const lastSavedTickRef = useRef<number>(0);
+  const initialSeekDoneRef = useRef<boolean>(false);
+
+  // Fetch SponsorBlock segments whenever video changes
+  useEffect(() => {
+    if (!video) return;
+
+    let cancelled = false;
+    ignoredSegmentsRef.current = new Set();
+    countedSegmentsRef.current = new Set();
+    initialSeekDoneRef.current = false;
+    setSkipToast(null);
+    setOpenMenu(null);
+    setIsBuffering(true);
+    setCurrentTime(initialTime || 0);
+    setDuration(video.duration || 0);
+    setLoadingSegments(true);
+
+    fetchSponsorSegments(video.videoId, video.duration).then((res) => {
+      if (cancelled) return;
+      setSegments(res.segments);
+      setSegmentsSource(res.source);
+      setLoadingSegments(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [video?.videoId]);
+
+  // Listen to fullscreen changes
+  useEffect(() => {
+    const handleFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    return () => document.removeEventListener('fullscreenchange', handleFsChange);
+  }, []);
+
+  // Auto-hide controls while playing
+  const scheduleControlsHide = useCallback(() => {
+    if (controlsTimerRef.current) {
+      window.clearTimeout(controlsTimerRef.current);
+    }
+    if (isPlaying && !openMenu) {
+      controlsTimerRef.current = window.setTimeout(() => {
+        setShowControls(false);
+      }, 2800);
+    }
+  }, [isPlaying, openMenu]);
+
+  useEffect(() => {
+    scheduleControlsHide();
+    return () => {
+      if (controlsTimerRef.current) {
+        window.clearTimeout(controlsTimerRef.current);
+      }
+    };
+  }, [scheduleControlsHide, showControls]);
+
+  const isCategoryEnabled = useCallback(
+    (category: SponsorCategory): boolean => {
+      switch (category) {
+        case 'sponsor':
+          return sponsorSettings.sponsor;
+        case 'selfpromo':
+          return sponsorSettings.selfpromo;
+        case 'interaction':
+          return sponsorSettings.interaction;
+        case 'intro':
+        case 'outro':
+          return sponsorSettings.introOutro;
+        default:
+          return false;
+      }
+    },
+    [sponsorSettings]
+  );
+
+  const showSkipNotification = useCallback((segment: SponsorSegment) => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    const label =
+      segment.category === 'sponsor'
+        ? 'Рекламная интеграция пропущена'
+        : `${CATEGORY_META[segment.category].label} пропущена`;
+
+    setSkipToast({ segment, label });
+    toastTimerRef.current = window.setTimeout(() => {
+      setSkipToast(null);
+    }, 3500);
+  }, []);
+
+  const handleUndoSkip = () => {
+    if (!skipToast || !videoRef.current) return;
+    const { segment } = skipToast;
+    ignoredSegmentsRef.current.add(segment.uuid);
+    videoRef.current.currentTime = segment.start;
+    setCurrentTime(segment.start);
+    setSkipToast(null);
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    triggerHaptic('light');
+  };
+
+  const togglePlay = useCallback(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (el.paused) {
+      el.play().catch(() => {
+        // Autoplay may be blocked until user interaction
+      });
+    } else {
+      el.pause();
+    }
+    setShowControls(true);
+    triggerHaptic('light');
+  }, []);
+
+  const seekBy = useCallback((delta: number) => {
+    const el = videoRef.current;
+    if (!el) return;
+    const maxDur = el.duration || duration || 0;
+    const target = Math.max(0, Math.min(maxDur, el.currentTime + delta));
+    el.currentTime = target;
+    setCurrentTime(target);
+    triggerHaptic('light');
+  }, [duration]);
+
+  const handleZoneTap = (
+    side: 'left' | 'right',
+    e: React.MouseEvent<HTMLDivElement>
+  ) => {
+    e.stopPropagation();
+    const now = Date.now();
+    const last = lastTapRef.current;
+
+    if (last && last.side === side && now - last.time < 260) {
+      if (tapTimerRef.current) {
+        window.clearTimeout(tapTimerRef.current);
+        tapTimerRef.current = null;
+      }
+      lastTapRef.current = null;
+      seekBy(side === 'left' ? -10 : 10);
+      setSeekFeedback({ side, key: now });
+      window.setTimeout(() => {
+        setSeekFeedback((prev) => (prev?.key === now ? null : prev));
+      }, 650);
+    } else {
+      lastTapRef.current = { time: now, side };
+      if (tapTimerRef.current) {
+        window.clearTimeout(tapTimerRef.current);
+      }
+      tapTimerRef.current = window.setTimeout(() => {
+        setOpenMenu(null);
+        setShowControls((prev) => !prev);
+        lastTapRef.current = null;
+      }, 240);
+    }
+  };
+
+  const handleSpeedSelect = (speed: PlaybackSpeed) => {
+    setPlaybackSpeed(speed);
+    if (videoRef.current) {
+      videoRef.current.playbackRate = speed;
+    }
+    setOpenMenu(null);
+    triggerHaptic('light');
+  };
+
+  const handleQualitySelect = (nextQuality: PlaybackQuality) => {
+    const el = videoRef.current;
+    const resumeAt = el ? el.currentTime : currentTime;
+    const wasPlaying = el ? !el.paused : isPlaying;
+
+    setQuality(nextQuality);
+    setOpenMenu(null);
+    triggerHaptic('light');
+
+    if (el) {
+      el.currentTime = resumeAt;
+      if (wasPlaying) {
+        el.play().catch(() => {});
+      }
+    }
+  };
+
+  const handlePictureInPicture = async () => {
+    const el = videoRef.current;
+    if (!el) return;
+    setPipError(null);
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else if ('requestPictureInPicture' in el) {
+        await el.requestPictureInPicture();
+      } else {
+        setPipError('Картинка в картинке не поддерживается этим браузером.');
+      }
+      triggerHaptic('light');
+    } catch {
+      setPipError('Запустите видео, чтобы активировать режим PiP.');
+    }
+  };
+
+  const handleFullscreen = async () => {
+    const container = playerShellRef.current;
+    const el = videoRef.current as (HTMLVideoElement & {
+      webkitEnterFullscreen?: () => void;
+    }) | null;
+    if (!container) return;
+
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else if (container.requestFullscreen) {
+        await container.requestFullscreen();
+      } else if (el?.webkitEnterFullscreen) {
+        el.webkitEnterFullscreen();
+      }
+      triggerHaptic('light');
+    } catch {
+      // Ignore fullscreen rejection
+    }
+  };
+
+  const seekFromClientX = (clientX: number) => {
+    const bar = timelineRef.current;
+    const el = videoRef.current;
+    if (!bar || !el) return;
+    const rect = bar.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const total = el.duration || duration || 1;
+    const nextTime = ratio * total;
+    el.currentTime = nextTime;
+    setCurrentTime(nextTime);
+  };
+
+  const handleTimeUpdate = () => {
+    const el = videoRef.current;
+    if (!el || !video) return;
+
+    const nowTime = el.currentTime;
+    const totalDur = el.duration || video.duration || 0;
+    setCurrentTime(nowTime);
+    if (totalDur > 0) setDuration(totalDur);
+
+    if (el.buffered.length > 0) {
+      setBufferedEnd(el.buffered.end(el.buffered.length - 1));
+    }
+
+    // Save watch progress every 2 seconds
+    if (Math.abs(nowTime - lastSavedTickRef.current) >= 2) {
+      lastSavedTickRef.current = nowTime;
+      onProgressUpdate(video, nowTime, totalDur);
+    }
+
+    // SponsorBlock auto-skip check
+    for (const seg of segments) {
+      if (!isCategoryEnabled(seg.category)) continue;
+      if (ignoredSegmentsRef.current.has(seg.uuid)) continue;
+
+      if (nowTime >= seg.start && nowTime < seg.end - 0.35) {
+        el.currentTime = seg.end;
+        setCurrentTime(seg.end);
+        triggerHaptic('light');
+        showSkipNotification(seg);
+
+        if (!countedSegmentsRef.current.has(seg.uuid)) {
+          countedSegmentsRef.current.add(seg.uuid);
+          onSkipSegment(seg.end - seg.start);
+        }
+        break;
+      }
+    }
+  };
+
+  const handleLoadedMetadata = () => {
+    const el = videoRef.current;
+    if (!el || !video) return;
+    if (el.duration && Number.isFinite(el.duration)) {
+      setDuration(el.duration);
+    }
+    el.playbackRate = playbackSpeed;
+    if (!initialSeekDoneRef.current && initialTime > 0 && initialTime < el.duration - 2) {
+      el.currentTime = initialTime;
+      setCurrentTime(initialTime);
+      initialSeekDoneRef.current = true;
+    }
+    setIsBuffering(false);
+    el.play().catch(() => {
+      setIsPlaying(false);
+    });
+  };
+
+  const handleClose = () => {
+    const el = videoRef.current;
+    if (el && video) {
+      onProgressUpdate(video, el.currentTime, el.duration || video.duration);
+      el.pause();
+    }
+    onClose();
+  };
+
+  if (!video) return null;
+
+  const effectiveDuration = duration || video.duration || 1;
+  const progressPercent = Math.min(100, Math.max(0, (currentTime / effectiveDuration) * 100));
+  const bufferedPercent = Math.min(100, Math.max(0, (bufferedEnd / effectiveDuration) * 100));
+
+  return (
+    <div
+      className={
+        isMinimized
+          ? 'fixed bottom-[68px] left-1/2 -translate-x-1/2 z-40 w-[calc(100%-16px)] max-w-[464px]'
+          : 'fixed inset-0 z-50 flex justify-center bg-[#0B0E14]/95 backdrop-blur-md'
+      }
+    >
+      <div
+        className={
+          isMinimized
+            ? 'w-full rounded-2xl bg-[#151A24]/95 backdrop-blur-xl border border-white/[0.1] shadow-2xl overflow-hidden flex items-center gap-2.5 p-2'
+            : 'w-full max-w-[480px] h-full flex flex-col bg-[#0B0E14] border-x border-white/[0.06] overflow-y-auto no-scrollbar'
+        }
+      >
+        {/* Top bar (full mode only) */}
+        {!isMinimized && (
+          <div className="flex items-center justify-between px-3 py-2 border-b border-white/[0.06] bg-[#0B0E14]/90 backdrop-blur-md sticky top-0 z-20">
+            <button
+              type="button"
+              onClick={() => {
+                onMinimizeChange(true);
+                triggerHaptic('light');
+              }}
+              aria-label="Свернуть в мини-плеер"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/[0.06] transition-colors"
+            >
+              <ChevronDown className="h-5 w-5" />
+            </button>
+
+            <div className="flex items-center gap-1.5 text-xs font-medium text-cyan-300">
+              <ShieldCheck className="h-4 w-4 text-cyan-400" />
+              <span>
+                {loadingSegments
+                  ? 'Поиск сегментов SponsorBlock...'
+                  : `SponsorBlock · ${segments.length} сегм.`}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleClose}
+              aria-label="Закрыть плеер"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-white/[0.06] transition-colors"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+        )}
+
+        {/* Video Element Shell — always mounted to keep playback continuous */}
+        <div
+          ref={playerShellRef}
+          className={
+            isMinimized
+              ? 'relative w-24 aspect-video rounded-xl overflow-hidden bg-black shrink-0 cursor-pointer'
+              : 'relative w-full aspect-video bg-black shrink-0 select-none overflow-hidden'
+          }
+          onClick={isMinimized ? () => onMinimizeChange(false) : undefined}
+        >
+          <video
+            ref={videoRef}
+            src={video.streamUrl}
+            poster={video.thumbnail}
+            playsInline
+            muted={isMuted}
+            preload="metadata"
+            onLoadedMetadata={handleLoadedMetadata}
+            onTimeUpdate={handleTimeUpdate}
+            onPlay={() => {
+              setIsPlaying(true);
+              setIsBuffering(false);
+            }}
+            onPause={() => {
+              setIsPlaying(false);
+              if (videoRef.current && video) {
+                onProgressUpdate(
+                  video,
+                  videoRef.current.currentTime,
+                  videoRef.current.duration || video.duration
+                );
+              }
+            }}
+            onWaiting={() => setIsBuffering(true)}
+            onCanPlay={() => setIsBuffering(false)}
+            onEnded={() => setIsPlaying(false)}
+            className="h-full w-full object-contain bg-black"
+          />
+
+          {/* Full Player Interactive Overlay */}
+          {!isMinimized && (
+            <>
+              {/* Left & Right Double-Tap Seek Zones */}
+              <div className="absolute inset-0 flex">
+                <div
+                  onClick={(e) => handleZoneTap('left', e)}
+                  className="w-1/2 h-full relative cursor-pointer"
+                >
+                  {seekFeedback?.side === 'left' && (
+                    <div className="absolute inset-y-4 left-4 right-8 rounded-2xl bg-white/10 backdrop-blur-sm flex flex-col items-center justify-center text-white animate-pulse">
+                      <RotateCcw className="h-6 w-6 mb-1" />
+                      <span className="font-mono text-xs font-bold">-10 сек</span>
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  onClick={(e) => handleZoneTap('right', e)}
+                  className="w-1/2 h-full relative cursor-pointer"
+                >
+                  {seekFeedback?.side === 'right' && (
+                    <div className="absolute inset-y-4 left-8 right-4 rounded-2xl bg-white/10 backdrop-blur-sm flex flex-col items-center justify-center text-white animate-pulse">
+                      <FastForward className="h-6 w-6 mb-1" />
+                      <span className="font-mono text-xs font-bold">+10 сек</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Buffering spinner */}
+              {isBuffering && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                  <div className="h-12 w-12 rounded-full bg-black/60 backdrop-blur-md flex items-center justify-center text-blue-400">
+                    <Loader2 className="h-6 w-6 animate-spin" />
+                  </div>
+                </div>
+              )}
+
+              {/* Center Play/Pause Button */}
+              {showControls && !isBuffering && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      togglePlay();
+                    }}
+                    aria-label={isPlaying ? 'Пауза' : 'Воспроизвести'}
+                    className="pointer-events-auto h-14 w-14 rounded-full bg-[#0B0E14]/75 backdrop-blur-md border border-white/15 flex items-center justify-center text-white hover:scale-105 active:scale-95 transition-transform shadow-xl"
+                  >
+                    {isPlaying ? (
+                      <Pause className="h-6 w-6 fill-current" />
+                    ) : (
+                      <Play className="h-6 w-6 fill-current ml-0.5" />
+                    )}
+                  </button>
+                </div>
+              )}
+
+              {/* SponsorBlock Skip Toast */}
+              {skipToast && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute top-3 left-3 right-3 z-30 flex items-center justify-between gap-2 rounded-xl bg-[#0B0E14]/90 backdrop-blur-md border border-yellow-400/35 px-3 py-2 shadow-lg"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <ShieldCheck className="h-4 w-4 text-yellow-400 shrink-0" />
+                    <span className="text-xs font-medium text-slate-100 truncate">
+                      {skipToast.label}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleUndoSkip}
+                    className="shrink-0 rounded-lg bg-white/10 hover:bg-white/20 px-2.5 py-1.5 text-xs font-semibold text-cyan-300 transition-colors"
+                  >
+                    Вернуть
+                  </button>
+                </div>
+              )}
+
+              {/* Bottom Controls Overlay */}
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-3 pt-8 pb-2.5 transition-opacity duration-200 ${
+                  showControls || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
+                }`}
+              >
+                {/* Interactive Progress Bar with SponsorBlock Colored Markers */}
+                <div
+                  ref={timelineRef}
+                  role="slider"
+                  aria-label="Шкала воспроизведения"
+                  aria-valuemin={0}
+                  aria-valuemax={Math.round(effectiveDuration)}
+                  aria-valuenow={Math.round(currentTime)}
+                  tabIndex={0}
+                  onClick={(e) => seekFromClientX(e.clientX)}
+                  onTouchStart={(e) => {
+                    if (e.touches[0]) seekFromClientX(e.touches[0].clientX);
+                  }}
+                  onTouchMove={(e) => {
+                    if (e.touches[0]) seekFromClientX(e.touches[0].clientX);
+                  }}
+                  className="relative h-5 flex items-center cursor-pointer group"
+                >
+                  <div className="relative w-full h-1.5 group-hover:h-2 transition-all rounded-full bg-white/20 overflow-hidden">
+                    {/* Buffered track */}
+                    <div
+                      className="absolute inset-y-0 left-0 bg-white/25"
+                      style={{ width: `${bufferedPercent}%` }}
+                    />
+
+                    {/* Played track */}
+                    <div
+                      className="absolute inset-y-0 left-0 bg-gradient-to-r from-blue-500 to-cyan-400"
+                      style={{ width: `${progressPercent}%` }}
+                    />
+
+                    {/* SponsorBlock segments overlaid on timeline */}
+                    {segments.map((seg) => {
+                      const leftPct = Math.min(
+                        100,
+                        Math.max(0, (seg.start / effectiveDuration) * 100)
+                      );
+                      const widthPct = Math.min(
+                        100 - leftPct,
+                        Math.max(0.8, ((seg.end - seg.start) / effectiveDuration) * 100)
+                      );
+                      const meta = CATEGORY_META[seg.category];
+                      return (
+                        <div
+                          key={seg.uuid}
+                          title={`${meta.label} (${formatDuration(seg.start)}–${formatDuration(
+                            seg.end
+                          )})`}
+                          className={`absolute inset-y-0 ${meta.colorClass} opacity-95`}
+                          style={{
+                            left: `${leftPct}%`,
+                            width: `${widthPct}%`,
+                          }}
+                        />
+                      );
+                    })}
+                  </div>
+
+                  {/* Scrubber Thumb */}
+                  <div
+                    className="absolute h-3.5 w-3.5 -ml-1.5 rounded-full bg-white shadow-md ring-2 ring-blue-500 pointer-events-none"
+                    style={{ left: `${progressPercent}%` }}
+                  />
+                </div>
+
+                {/* Controls Row */}
+                <div className="mt-1 flex items-center justify-between gap-1">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={togglePlay}
+                      aria-label={isPlaying ? 'Пауза' : 'Играть'}
+                      className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-white hover:bg-white/10 transition-colors"
+                    >
+                      {isPlaying ? (
+                        <Pause className="h-4.5 w-4.5 fill-current" />
+                      ) : (
+                        <Play className="h-4.5 w-4.5 fill-current" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMuted((m) => !m);
+                        triggerHaptic('light');
+                      }}
+                      aria-label={isMuted ? 'Включить звук' : 'Выключить звук'}
+                      className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-slate-200 hover:bg-white/10 transition-colors"
+                    >
+                      {isMuted ? (
+                        <VolumeX className="h-4 w-4" />
+                      ) : (
+                        <Volume2 className="h-4 w-4" />
+                      )}
+                    </button>
+
+                    <span className="ml-1 font-mono text-[11px] text-slate-200 tabular-nums whitespace-nowrap">
+                      {formatDuration(currentTime)} / {formatDuration(effectiveDuration)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1 relative">
+                    {/* Speed selector */}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenMenu((prev) => (prev === 'speed' ? null : 'speed'))
+                      }
+                      className="min-h-[36px] px-2 rounded-lg text-xs font-mono font-semibold text-slate-200 hover:bg-white/10 transition-colors"
+                    >
+                      {playbackSpeed}x
+                    </button>
+
+                    {/* Quality selector */}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenMenu((prev) => (prev === 'quality' ? null : 'quality'))
+                      }
+                      className="min-h-[36px] px-2 rounded-lg text-xs font-mono font-semibold text-cyan-300 hover:bg-white/10 transition-colors"
+                    >
+                      {quality}
+                    </button>
+
+                    {/* PiP */}
+                    <button
+                      type="button"
+                      onClick={handlePictureInPicture}
+                      aria-label="Картинка в картинке"
+                      title="Картинка в картинке"
+                      className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-slate-200 hover:bg-white/10 transition-colors"
+                    >
+                      <PictureInPicture2 className="h-4 w-4" />
+                    </button>
+
+                    {/* Fullscreen */}
+                    <button
+                      type="button"
+                      onClick={handleFullscreen}
+                      aria-label={isFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'}
+                      className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-slate-200 hover:bg-white/10 transition-colors"
+                    >
+                      {isFullscreen ? (
+                        <Minimize2 className="h-4 w-4" />
+                      ) : (
+                        <Maximize2 className="h-4 w-4" />
+                      )}
+                    </button>
+
+                    {/* Speed Popover */}
+                    {openMenu === 'speed' && (
+                      <div className="absolute bottom-11 right-16 rounded-xl bg-[#151A24] border border-white/10 p-1.5 shadow-xl flex flex-col gap-0.5 z-30">
+                        {SPEED_OPTIONS.map((sp) => (
+                          <button
+                            key={sp}
+                            type="button"
+                            onClick={() => handleSpeedSelect(sp)}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-mono text-left transition-colors ${
+                              playbackSpeed === sp
+                                ? 'bg-blue-600 text-white font-semibold'
+                                : 'text-slate-300 hover:bg-white/10'
+                            }`}
+                          >
+                            {sp}x
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Quality Popover */}
+                    {openMenu === 'quality' && (
+                      <div className="absolute bottom-11 right-4 rounded-xl bg-[#151A24] border border-white/10 p-1.5 shadow-xl flex flex-col gap-0.5 z-30">
+                        {QUALITY_OPTIONS.map((q) => (
+                          <button
+                            key={q}
+                            type="button"
+                            onClick={() => handleQualitySelect(q)}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-mono text-left transition-colors ${
+                              quality === q
+                                ? 'bg-cyan-600 text-white font-semibold'
+                                : 'text-slate-300 hover:bg-white/10'
+                            }`}
+                          >
+                            {q}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Minimized Mode Info & Controls */}
+        {isMinimized && (
+          <>
+            <button
+              type="button"
+              onClick={() => onMinimizeChange(false)}
+              className="flex-1 min-w-0 text-left"
+            >
+              <p className="text-xs font-semibold text-slate-100 truncate">
+                {video.title}
+              </p>
+              <p className="text-[11px] text-slate-400 truncate">
+                {video.channelName} · {formatDuration(currentTime)}
+              </p>
+            </button>
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={togglePlay}
+                aria-label={isPlaying ? 'Пауза' : 'Воспроизвести'}
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-white hover:bg-white/[0.08]"
+              >
+                {isPlaying ? (
+                  <Pause className="h-4.5 w-4.5 fill-current" />
+                ) : (
+                  <Play className="h-4.5 w-4.5 fill-current" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={handleClose}
+                aria-label="Закрыть мини-плеер"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-white/[0.08]"
+              >
+                <X className="h-4.5 w-4.5" />
+              </button>
+            </div>
+          </>
+        )}
+
+        {/* Full Player Details & SponsorBlock Segment Breakdown */}
+        {!isMinimized && (
+          <div className="p-4 space-y-4 pb-8">
+            {pipError && (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 px-3 py-2 text-xs text-amber-200">
+                {pipError}
+              </div>
+            )}
+
+            <div>
+              <h1 className="text-lg font-bold leading-snug text-slate-100">
+                {video.title}
+              </h1>
+              <div className="mt-1.5 flex items-center gap-2 text-xs text-slate-400">
+                <span>{video.views}</span>
+                <span aria-hidden="true">·</span>
+                <span>{video.publishedAt}</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono text-slate-300">{quality}</span>
+              </div>
+            </div>
+
+            {/* Channel & Actions Row */}
+            <div className="flex items-center justify-between gap-2.5 rounded-2xl bg-[#151A24] border border-white/[0.06] p-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div
+                  className="h-10 w-10 rounded-full shrink-0 flex items-center justify-center text-xs font-bold text-white"
+                  style={{ backgroundColor: video.channelAccent || '#3B82F6' }}
+                >
+                  {video.channelAvatar}
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-slate-100 truncate">
+                    {video.channelName}
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    Без рекламы и трекеров
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onToggleSave(video);
+                    triggerHaptic('light');
+                  }}
+                  className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-colors ${
+                    isSaved
+                      ? 'bg-blue-500/15 border-blue-400/40 text-blue-300'
+                      : 'bg-white/[0.04] border-white/[0.08] text-slate-200 hover:bg-white/[0.08]'
+                  }`}
+                >
+                  <Bookmark className={`h-3.5 w-3.5 ${isSaved ? 'fill-current' : ''}`} />
+                  <span>{isSaved ? 'Сохранено' : 'Сохранить'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onToggleSubscribe(video);
+                    triggerHaptic('light');
+                  }}
+                  className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                    isSubscribed
+                      ? 'bg-white/[0.08] text-slate-200'
+                      : 'bg-blue-600 hover:bg-blue-500 text-white'
+                  }`}
+                >
+                  {isSubscribed ? (
+                    <>
+                      <UserCheck className="h-3.5 w-3.5 text-cyan-400" />
+                      <span>В подписках</span>
+                    </>
+                  ) : (
+                    <>
+                      <UserPlus className="h-3.5 w-3.5" />
+                      <span>Подписаться</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* SponsorBlock Timeline Inspector */}
+            <div className="rounded-2xl bg-[#151A24] border border-white/[0.06] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="h-4 w-4 text-cyan-400" />
+                  <h3 className="text-xs font-semibold text-slate-100">
+                    Разметка SponsorBlock
+                  </h3>
+                </div>
+                <span className="text-[11px] text-slate-400">
+                  {segmentsSource === 'api'
+                    ? 'База sponsor.ajay.app'
+                    : 'Демо-разметка [5–15с, 35–50с]'}
+                </span>
+              </div>
+
+              <div className="mt-2.5 flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-yellow-400" />
+                  Реклама
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-purple-500" />
+                  Самореклама
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-cyan-400" />
+                  Вступление / призыв
+                </span>
+              </div>
+
+              <div className="mt-3 space-y-2">
+                {segments.map((seg) => {
+                  const meta = CATEGORY_META[seg.category];
+                  const active = isCategoryEnabled(seg.category);
+                  return (
+                    <div
+                      key={seg.uuid}
+                      className="flex items-center justify-between gap-2 rounded-xl bg-[#0B0E14]/70 border border-white/[0.05] px-3 py-2"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className={`h-2.5 w-2.5 rounded-full shrink-0 ${meta.colorClass}`}
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-slate-200 truncate">
+                            {meta.label}
+                          </p>
+                          <p className="font-mono text-[11px] text-slate-400 tabular-nums">
+                            {formatDuration(seg.start)} – {formatDuration(seg.end)} ·{' '}
+                            {active ? 'Автопропуск вкл.' : 'Отключено в настройках'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!videoRef.current) return;
+                          ignoredSegmentsRef.current.delete(seg.uuid);
+                          const previewStart = Math.max(0, seg.start - 2);
+                          videoRef.current.currentTime = previewStart;
+                          setCurrentTime(previewStart);
+                          videoRef.current.play().catch(() => {});
+                          triggerHaptic('light');
+                        }}
+                        className="shrink-0 rounded-lg bg-white/[0.06] hover:bg-blue-500/20 px-2.5 py-1.5 text-[11px] font-medium text-blue-300 transition-colors whitespace-nowrap"
+                      >
+                        Тест за 2с
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Description */}
+            <div className="rounded-2xl bg-[#151A24]/60 border border-white/[0.05] p-3.5">
+              <p className="text-xs leading-relaxed text-slate-300">
+                {video.description}
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,130 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isOwner(userId) {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.uid == userId;
+    }
+
+    match /users/{userId} {
+      function validProfile(d) {
+        return d.keys().hasAll(['uid', 'displayName', 'telegramId', 'isPro', 'proPlan', 'proActivatedAt', 'savedSeconds', 'skippedCount', 'sponsorSettings', 'createdAt', 'updatedAt'])
+          && d.keys().hasOnly(['uid', 'displayName', 'telegramId', 'isPro', 'proPlan', 'proActivatedAt', 'savedSeconds', 'skippedCount', 'sponsorSettings', 'createdAt', 'updatedAt'])
+          && d.uid == userId
+          && d.displayName is string && d.displayName.size() <= 120
+          && d.telegramId is number && d.telegramId >= 0
+          && d.isPro is bool
+          && d.proPlan in ['none', 'monthly', 'lifetime']
+          && d.proActivatedAt is string && d.proActivatedAt.size() <= 64
+          && d.savedSeconds is number && d.savedSeconds >= 0
+          && d.skippedCount is number && d.skippedCount >= 0
+          && d.sponsorSettings is map
+          && d.sponsorSettings.keys().hasOnly(['sponsor', 'selfpromo', 'interaction', 'introOutro'])
+          && d.createdAt is timestamp
+          && d.updatedAt is timestamp;
+      }
+
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && validProfile(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && validProfile(request.resource.data)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/subscriptions/{channelId} {
+      function validSub(d) {
+        return d.keys().hasAll(['ownerUid', 'channelId', 'title', 'url', 'accent', 'importedAt', 'createdAt'])
+          && d.keys().hasOnly(['ownerUid', 'channelId', 'title', 'url', 'accent', 'importedAt', 'createdAt'])
+          && d.ownerUid == userId
+          && d.channelId == channelId
+          && channelId.size() <= 128
+          && d.title is string && d.title.size() <= 160
+          && d.url is string && d.url.size() <= 512
+          && d.accent is string && d.accent.size() <= 16
+          && d.importedAt is string && d.importedAt.size() <= 64
+          && d.createdAt is timestamp;
+      }
+
+      allow get: if isOwner(userId);
+      allow list: if isOwner(userId) && resource.data.ownerUid == request.auth.uid;
+      allow create: if isOwner(userId)
+        && validSub(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && exists(/databases/$(database)/documents/users/$(userId));
+      allow update: if isOwner(userId)
+        && validSub(request.resource.data)
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.channelId == resource.data.channelId
+        && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/watchLater/{videoId} {
+      function validSaved(d) {
+        return d.keys().hasAll(['ownerUid', 'videoId', 'title', 'channelId', 'channelName', 'views', 'publishedAt', 'duration', 'thumbnail', 'streamUrl', 'category', 'savedAt'])
+          && d.keys().hasOnly(['ownerUid', 'videoId', 'title', 'channelId', 'channelName', 'views', 'publishedAt', 'duration', 'thumbnail', 'streamUrl', 'category', 'savedAt'])
+          && d.ownerUid == userId
+          && d.videoId == videoId
+          && videoId.size() <= 128
+          && d.title is string && d.title.size() <= 240
+          && d.channelName is string && d.channelName.size() <= 160
+          && d.duration is number && d.duration >= 0
+          && d.streamUrl is string && d.streamUrl.size() <= 1024
+          && d.savedAt is timestamp;
+      }
+
+      allow get: if isOwner(userId);
+      allow list: if isOwner(userId) && resource.data.ownerUid == request.auth.uid;
+      allow create: if isOwner(userId)
+        && validSaved(request.resource.data)
+        && request.resource.data.savedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(userId));
+      allow update: if false;
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/history/{videoId} {
+      function validHistory(d) {
+        return d.keys().hasAll(['ownerUid', 'videoId', 'title', 'channelId', 'channelName', 'views', 'publishedAt', 'duration', 'thumbnail', 'streamUrl', 'category', 'progressSeconds', 'updatedAt'])
+          && d.keys().hasOnly(['ownerUid', 'videoId', 'title', 'channelId', 'channelName', 'views', 'publishedAt', 'duration', 'thumbnail', 'streamUrl', 'category', 'progressSeconds', 'updatedAt'])
+          && d.ownerUid == userId
+          && d.videoId == videoId
+          && videoId.size() <= 128
+          && d.title is string && d.title.size() <= 240
+          && d.channelName is string && d.channelName.size() <= 160
+          && d.duration is number && d.duration >= 0
+          && d.progressSeconds is number && d.progressSeconds >= 0
+          && d.streamUrl is string && d.streamUrl.size() <= 1024
+          && d.updatedAt is timestamp;
+      }
+
+      allow get: if isOwner(userId);
+      allow list: if isOwner(userId) && resource.data.ownerUid == request.auth.uid;
+      allow create: if isOwner(userId)
+        && validHistory(request.resource.data)
+        && request.resource.data.updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(userId));
+      allow update: if isOwner(userId)
+        && validHistory(request.resource.data)
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.videoId == resource.data.videoId
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['progressSeconds', 'duration', 'updatedAt']);
+      allow delete: if isOwner(userId);
+    }
+  }
+}

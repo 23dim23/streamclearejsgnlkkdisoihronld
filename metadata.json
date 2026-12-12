@@ -1,0 +1,6 @@
+{
+  "name": "ClearStream",
+  "description": "Telegram Mini App для просмотра YouTube без рекламы с автоматическим пропуском спонсорских интеграций через SponsorBlock.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

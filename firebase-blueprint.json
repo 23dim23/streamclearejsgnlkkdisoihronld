@@ -1,0 +1,208 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User profile preferences, PRO subscription status, and SponsorBlock statistics.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "telegramId": {
+          "type": "number"
+        },
+        "isPro": {
+          "type": "boolean"
+        },
+        "proPlan": {
+          "type": "string",
+          "enum": ["none", "monthly", "lifetime"],
+          "maxLength": 20
+        },
+        "proActivatedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "savedSeconds": {
+          "type": "number"
+        },
+        "skippedCount": {
+          "type": "number"
+        },
+        "sponsorSettings": {
+          "type": "object",
+          "properties": {
+            "sponsor": { "type": "boolean" },
+            "selfpromo": { "type": "boolean" },
+            "interaction": { "type": "boolean" },
+            "introOutro": { "type": "boolean" }
+          }
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "isPro",
+        "proPlan",
+        "savedSeconds",
+        "skippedCount",
+        "sponsorSettings",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChannelSubscription": {
+      "title": "ChannelSubscription",
+      "description": "Subscribed YouTube channel imported via CSV or added in player.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "accent": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 16
+        },
+        "importedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "channelId",
+        "title",
+        "url",
+        "accent",
+        "importedAt",
+        "createdAt"
+      ]
+    },
+    "SavedVideo": {
+      "title": "SavedVideo",
+      "description": "Video saved to the user's Watch Later list.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "videoId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "channelName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "views": { "type": "string", "maxLength": 80 },
+        "publishedAt": { "type": "string", "maxLength": 80 },
+        "duration": { "type": "number" },
+        "thumbnail": { "type": "string", "maxLength": 512 },
+        "streamUrl": { "type": "string", "maxLength": 1024 },
+        "category": { "type": "string", "maxLength": 40 },
+        "savedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "videoId",
+        "title",
+        "channelId",
+        "channelName",
+        "views",
+        "publishedAt",
+        "duration",
+        "thumbnail",
+        "streamUrl",
+        "category",
+        "savedAt"
+      ]
+    },
+    "WatchHistoryItem": {
+      "title": "WatchHistoryItem",
+      "description": "Watched video entry with saved resume timestamp.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "videoId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "channelName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "views": { "type": "string", "maxLength": 80 },
+        "publishedAt": { "type": "string", "maxLength": 80 },
+        "duration": { "type": "number" },
+        "thumbnail": { "type": "string", "maxLength": 512 },
+        "streamUrl": { "type": "string", "maxLength": 1024 },
+        "category": { "type": "string", "maxLength": 40 },
+        "progressSeconds": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "videoId",
+        "title",
+        "channelId",
+        "channelName",
+        "views",
+        "publishedAt",
+        "duration",
+        "thumbnail",
+        "streamUrl",
+        "category",
+        "progressSeconds",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile, PRO status, SponsorBlock preferences, and time-saved counters."
+    },
+    "/users/{userId}/subscriptions/{channelId}": {
+      "schema": { "$ref": "#/entities/ChannelSubscription" },
+      "description": "User's YouTube channel subscriptions."
+    },
+    "/users/{userId}/watchLater/{videoId}": {
+      "schema": { "$ref": "#/entities/SavedVideo" },
+      "description": "User's Watch Later queue."
+    },
+    "/users/{userId}/history/{videoId}": {
+      "schema": { "$ref": "#/entities/WatchHistoryItem" },
+      "description": "User's watch history with resume position."
+    }
+  }
+}
