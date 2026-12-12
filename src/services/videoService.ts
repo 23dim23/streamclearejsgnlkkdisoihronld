@@ -19,21 +19,26 @@ const INVIDIOUS_PUBLIC_APIS = [
   'https://inv.nadeko.net',
 ];
 
-const FALLBACK_OPEN_STREAMS = [
+export const FALLBACK_OPEN_STREAMS = [
   {
-    streamUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
-    duration: 596,
+    streamUrl: 'https://media.w3.org/2010/05/bunny/movie.mp4',
+    duration: 60,
     thumbnail: '/src/assets/images/thumb_nature_cinema_1797095910155.jpg',
   },
   {
-    streamUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4',
-    duration: 734,
+    streamUrl: 'https://media.w3.org/2010/05/video/movie_300.mp4',
+    duration: 300,
     thumbnail: '/src/assets/images/thumb_tech_chips_1797095910864.jpg',
   },
   {
-    streamUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4',
-    duration: 888,
+    streamUrl: 'https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4',
+    duration: 52,
     thumbnail: '/src/assets/images/thumb_scifi_station_1797095911647.jpg',
+  },
+  {
+    streamUrl: 'https://vjs.zencdn.net/v/oceans.mp4',
+    duration: 46,
+    thumbnail: '/src/assets/images/thumb_nature_cinema_1797095910155.jpg',
   },
 ];
 
@@ -370,25 +375,24 @@ export async function fetchVideoStream(
       const contentType = edgeRes.headers.get('content-type') || '';
       if (contentType.includes('application/json')) {
         const data = await edgeRes.json();
-        if (data.streamUrl) {
-          return {
-            videoId: extractedId,
-            title: existingMeta?.title || data.title || `Видео YouTube (${extractedId})`,
-            channelId: existingMeta?.channelId || data.channelId || `UC_${extractedId}`,
-            channelName: existingMeta?.channelName || data.channelName || 'YouTube Канал',
-            channelAvatar: (existingMeta?.channelName || data.channelName || 'YT').slice(0, 2).toUpperCase(),
-            channelAccent: existingMeta?.channelAccent || '#06B6D4',
-            views: existingMeta?.views || data.views || 'YouTube',
-            publishedAt: existingMeta?.publishedAt || data.publishedAt || 'YouTube',
-            duration: Number(data.duration) || existingMeta?.duration || 596,
-            thumbnail: existingMeta?.thumbnail || data.thumbnail || `https://i.ytimg.com/vi/${extractedId}/hqdefault.jpg`,
-            streamUrl: data.streamUrl,
-            category: existingMeta?.category || 'Технологии',
-            description: data.isDirectStream
-              ? `Прямой поток YouTube (${extractedId}) без рекламы со SponsorBlock.`
-              : `Метаданные YouTube (${extractedId}) и сегменты SponsorBlock загружены. Для прямого потока YouTube подключите BACKEND_URL (yt-dlp).`,
-          };
-        }
+        return {
+          videoId: extractedId,
+          title: existingMeta?.title || data.title || `Видео YouTube (${extractedId})`,
+          channelId: existingMeta?.channelId || data.channelId || `UC_${extractedId}`,
+          channelName: existingMeta?.channelName || data.channelName || 'YouTube Канал',
+          channelAvatar: (existingMeta?.channelName || data.channelName || 'YT').slice(0, 2).toUpperCase(),
+          channelAccent: existingMeta?.channelAccent || '#06B6D4',
+          views: existingMeta?.views || data.views || 'YouTube',
+          publishedAt: existingMeta?.publishedAt || data.publishedAt || 'YouTube',
+          duration: Number(data.duration) || existingMeta?.duration || 360,
+          thumbnail: existingMeta?.thumbnail || data.thumbnail || `https://i.ytimg.com/vi/${extractedId}/hqdefault.jpg`,
+          streamUrl: data.streamUrl || '',
+          isFallbackStream: !data.streamUrl,
+          category: existingMeta?.category || 'Технологии',
+          description: data.isDirectStream
+            ? `Прямой поток YouTube (${extractedId}) без рекламы со SponsorBlock.`
+            : `Воспроизведение выбранного видео YouTube (${extractedId}) с разметкой SponsorBlock. Для чистого MP4-потока подключите FastAPI + yt-dlp в API_CONFIG.BACKEND_URL.`,
+        };
       }
     }
   } catch {
@@ -437,6 +441,7 @@ export async function fetchVideoStream(
           duration: Number(data.duration) || existingMeta?.duration || 360,
           thumbnail: existingMeta?.thumbnail || data.thumbnailUrl || `https://i.ytimg.com/vi/${extractedId}/hqdefault.jpg`,
           streamUrl: muxed.url,
+          isFallbackStream: false,
           category: existingMeta?.category || 'Технологии',
           description: `Прямой поток YouTube (${extractedId}) без рекламы со SponsorBlock.`,
         };
@@ -446,22 +451,44 @@ export async function fetchVideoStream(
     }
   }
 
-  // 4. Open CDN stream fallback preserving real YouTube ID for SponsorBlock
-  const fallbackStream = pickFallbackStream(extractedId);
+  // 4. Fetch YouTube oEmbed metadata (when opened via raw URL) and play exact YouTube videoId with SponsorBlock
+  let oembedTitle = existingMeta?.title;
+  let oembedChannel = existingMeta?.channelName;
+  if (!oembedTitle) {
+    try {
+      const oembedRes = await fetch(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(
+          `https://www.youtube.com/watch?v=${extractedId}`
+        )}&format=json`
+      );
+      if (oembedRes.ok) {
+        const oembed = (await oembedRes.json()) as {
+          title?: string;
+          author_name?: string;
+        };
+        oembedTitle = oembed.title || oembedTitle;
+        oembedChannel = oembed.author_name || oembedChannel;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   return {
     videoId: extractedId,
-    title: existingMeta?.title || `Видео YouTube (${extractedId}) — Поток без рекламы`,
+    title: oembedTitle || `Видео YouTube (${extractedId})`,
     channelId: existingMeta?.channelId || `UC_${extractedId}`,
-    channelName: existingMeta?.channelName || 'YouTube Direct Stream',
-    channelAvatar: existingMeta?.channelAvatar || 'YT',
+    channelName: oembedChannel || 'YouTube Канал',
+    channelAvatar: (oembedChannel || existingMeta?.channelAvatar || 'YT').slice(0, 2).toUpperCase(),
     channelAccent: existingMeta?.channelAccent || '#06B6D4',
-    views: existingMeta?.views || 'Прямой запуск по ссылке',
-    publishedAt: existingMeta?.publishedAt || 'Только что',
-    duration: existingMeta?.duration || fallbackStream.duration,
+    views: existingMeta?.views || 'YouTube',
+    publishedAt: existingMeta?.publishedAt || 'YouTube',
+    duration: existingMeta?.duration || 360,
     thumbnail: existingMeta?.thumbnail || `https://i.ytimg.com/vi/${extractedId}/hqdefault.jpg`,
-    streamUrl: existingMeta?.streamUrl || fallbackStream.streamUrl,
+    streamUrl: '',
+    isFallbackStream: true,
     category: existingMeta?.category || 'Технологии',
-    description: `Воспроизведение в тестовом потоке с реальным YouTube ID ${extractedId} и сегментами SponsorBlock из sponsor.ajay.app. Для прямого извлечения любых потоков YouTube подключите FastAPI + yt-dlp в API_CONFIG.BACKEND_URL.`,
+    description: `Воспроизведение выбранного видео YouTube (${extractedId}) с автопропуском сегментов SponsorBlock из sponsor.ajay.app. Для прямого MP4-потока без YouTube-плеера подключите сервер yt-dlp в API_CONFIG.BACKEND_URL.`,
   };
 }
 

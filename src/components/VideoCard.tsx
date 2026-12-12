@@ -41,7 +41,7 @@ export function VideoCard({
         }}
         className="relative aspect-video w-full overflow-hidden bg-[#0F131C] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
       >
-        {!imgError ? (
+        {!imgError && video.thumbnail ? (
           <img
             src={video.thumbnail}
             alt={video.title}

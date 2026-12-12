@@ -7,7 +7,7 @@ const PIPED_INSTANCES = [
 ];
 
 const OPEN_FALLBACK_MP4 =
-  'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4';
+  'https://media.w3.org/2010/05/bunny/movie.mp4';
 
 function extractId(raw: string): string | null {
   if (/^[a-zA-Z0-9_-]{11}$/.test(raw)) return raw;
@@ -72,7 +72,7 @@ export const onRequestGet = async (context: { request: Request }) => {
             publishedAt: data.uploadDate || 'YouTube',
             duration: Number(data.duration) || 360,
             thumbnail: data.thumbnailUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-            streamUrl: preferredMp4?.url || OPEN_FALLBACK_MP4,
+            streamUrl: preferredMp4?.url || '',
             isDirectStream: Boolean(preferredMp4?.url),
           }),
           {
@@ -102,7 +102,7 @@ export const onRequestGet = async (context: { request: Request }) => {
           publishedAt: 'YouTube',
           duration: 596,
           thumbnail: oembed.thumbnail_url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-          streamUrl: OPEN_FALLBACK_MP4,
+          streamUrl: '',
           isDirectStream: false,
         }),
         { headers: { 'content-type': 'application/json; charset=utf-8' } }
@@ -122,7 +122,7 @@ export const onRequestGet = async (context: { request: Request }) => {
       publishedAt: 'YouTube',
       duration: 596,
       thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-      streamUrl: OPEN_FALLBACK_MP4,
+      streamUrl: '',
       isDirectStream: false,
     }),
     { headers: { 'content-type': 'application/json; charset=utf-8' } }

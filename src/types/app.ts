@@ -41,6 +41,7 @@ export interface VideoItem {
   duration: number;
   thumbnail: string;
   streamUrl: string;
+  isFallbackStream?: boolean;
   category: Exclude<VideoCategory, 'Все'>;
   description: string;
 }

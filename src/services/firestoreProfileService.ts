@@ -102,7 +102,7 @@ export async function loadOrCreateCloudProfile(
           publishedAt: clampStr(video.publishedAt, 80, ''),
           duration: Math.max(0, Math.round(video.duration || 0)),
           thumbnail: clampStr(video.thumbnail, 512, ''),
-          streamUrl: clampStr(video.streamUrl, 1024, 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4'),
+          streamUrl: clampStr(video.streamUrl, 1024, 'https://media.w3.org/2010/05/bunny/movie.mp4'),
           category: clampStr(video.category, 40, 'Технологии'),
           savedAt: serverTimestamp(),
         });
@@ -331,7 +331,7 @@ export async function toggleCloudWatchLater(
         publishedAt: clampStr(video.publishedAt, 80, ''),
         duration: Math.max(0, Math.round(video.duration || 0)),
         thumbnail: clampStr(video.thumbnail, 512, ''),
-        streamUrl: clampStr(video.streamUrl, 1024, 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4'),
+        streamUrl: clampStr(video.streamUrl, 1024, 'https://media.w3.org/2010/05/bunny/movie.mp4'),
         category: clampStr(video.category, 40, 'Технологии'),
         savedAt: serverTimestamp(),
       });
@@ -372,7 +372,7 @@ export async function upsertCloudHistory(
         publishedAt: clampStr(video.publishedAt, 80, ''),
         duration: Math.max(1, Math.round(duration || video.duration || 1)),
         thumbnail: clampStr(video.thumbnail, 512, ''),
-        streamUrl: clampStr(video.streamUrl, 1024, 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4'),
+        streamUrl: clampStr(video.streamUrl, 1024, 'https://media.w3.org/2010/05/bunny/movie.mp4'),
         category: clampStr(video.category, 40, 'Технологии'),
         progressSeconds: Math.max(0, Math.round(progressSeconds)),
         updatedAt: serverTimestamp(),

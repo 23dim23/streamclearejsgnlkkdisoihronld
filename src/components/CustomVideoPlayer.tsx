@@ -25,7 +25,9 @@ import {
   SponsorSegment,
   VideoItem,
 } from '../types/app';
+import { DEMO_VIDEOS } from '../data/mockVideos';
 import {
+  FALLBACK_OPEN_STREAMS,
   fetchSponsorSegments,
   formatDuration,
   pickFallbackStream,
@@ -50,6 +52,109 @@ interface CustomVideoPlayerProps {
 interface SkipToastState {
   segment: SponsorSegment;
   label: string;
+}
+
+interface YouTubePlayerInstance {
+  playVideo: () => void;
+  pauseVideo: () => void;
+  seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
+  getCurrentTime: () => number;
+  getDuration: () => number;
+  getVideoLoadedFraction: () => number;
+  setPlaybackRate: (suggestedRate: number) => void;
+  mute: () => void;
+  unMute: () => void;
+  getPlayerState: () => number;
+  destroy: () => void;
+}
+
+interface YouTubeApiNamespace {
+  Player: new (
+    element: HTMLElement,
+    options: {
+      width?: string | number;
+      height?: string | number;
+      videoId: string;
+      playerVars?: Record<string, string | number>;
+      events?: {
+        onReady?: (event: { target: YouTubePlayerInstance }) => void;
+        onStateChange?: (event: {
+          target: YouTubePlayerInstance;
+          data: number;
+        }) => void;
+        onError?: (event: { data: number }) => void;
+      };
+    }
+  ) => YouTubePlayerInstance;
+  PlayerState?: {
+    UNSTARTED: number;
+    ENDED: number;
+    PLAYING: number;
+    PAUSED: number;
+    BUFFERING: number;
+    CUED: number;
+  };
+}
+
+declare global {
+  interface Window {
+    YT?: YouTubeApiNamespace;
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+let ytApiLoadPromise: Promise<YouTubeApiNamespace> | null = null;
+
+function loadYouTubeIframeApi(): Promise<YouTubeApiNamespace> {
+  if (typeof window === 'undefined') {
+    return Promise.reject(new Error('Window unavailable'));
+  }
+  if (window.YT?.Player) {
+    return Promise.resolve(window.YT);
+  }
+  if (ytApiLoadPromise) {
+    return ytApiLoadPromise;
+  }
+
+  ytApiLoadPromise = new Promise<YouTubeApiNamespace>((resolve, reject) => {
+    const existingReady = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      if (existingReady) {
+        try {
+          existingReady();
+        } catch {
+          // ignore
+        }
+      }
+      if (window.YT?.Player) {
+        resolve(window.YT);
+      } else {
+        reject(new Error('YT Player API unavailable'));
+      }
+    };
+
+    const existingScript = document.querySelector<HTMLScriptElement>(
+      'script[src*="youtube.com/iframe_api"]'
+    );
+    if (!existingScript) {
+      const script = document.createElement('script');
+      script.src = 'https://www.youtube.com/iframe_api';
+      script.async = true;
+      script.onerror = () => {
+        ytApiLoadPromise = null;
+        reject(new Error('Failed to load YouTube IFrame API'));
+      };
+      document.head.appendChild(script);
+    }
+
+    window.setTimeout(() => {
+      if (window.YT?.Player) {
+        resolve(window.YT);
+      }
+    }, 1500);
+  });
+
+  return ytApiLoadPromise;
 }
 
 const SPEED_OPTIONS: PlaybackSpeed[] = [1, 1.25, 1.5, 2];
@@ -101,9 +206,13 @@ export function CustomVideoPlayer({
   onProgressUpdate,
 }: CustomVideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const ytContainerRef = useRef<HTMLDivElement | null>(null);
+  const ytPlayerRef = useRef<YouTubePlayerInstance | null>(null);
   const playerShellRef = useRef<HTMLDivElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
 
+  const [playerEngine, setPlayerEngine] = useState<'html5' | 'youtube'>('html5');
+  const [hasStartedYt, setHasStartedYt] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(true);
   const [currentTime, setCurrentTime] = useState(0);
@@ -116,7 +225,7 @@ export function CustomVideoPlayer({
   const [openMenu, setOpenMenu] = useState<'speed' | 'quality' | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pipError, setPipError] = useState<string | null>(null);
-  const [activeStreamUrl, setActiveStreamUrl] = useState<string>('');
+  const [activeStreamUrl, setActiveStreamUrl] = useState<string | null>(null);
   const [streamNotice, setStreamNotice] = useState<string | null>(null);
   const hasStreamLoadedRef = useRef<boolean>(false);
 
@@ -138,25 +247,77 @@ export function CustomVideoPlayer({
   const lastTapRef = useRef<{ time: number; side: 'left' | 'right' } | null>(null);
   const lastSavedTickRef = useRef<number>(0);
   const initialSeekDoneRef = useRef<boolean>(false);
+  const fallbackIndexRef = useRef<number>(0);
 
-  const fallbackToOpenStream = useCallback(
+  const isKnownOpenStream = useCallback((url: string | undefined) => {
+    if (!url) return false;
+    return FALLBACK_OPEN_STREAMS.some((s) => s.streamUrl === url) ||
+      url.includes('media.w3.org/2010/05/') ||
+      url.includes('download.blender.org/') ||
+      url.includes('vjs.zencdn.net/');
+  }, []);
+
+  const normalizeDirectStreamUrl = useCallback(
+    (rawUrl: string | undefined, videoId: string, isFallback?: boolean): string | null => {
+      if (isFallback || !rawUrl) {
+        return null;
+      }
+      const isDemoVideo = DEMO_VIDEOS.some((d) => d.videoId === videoId);
+      if (!isDemoVideo && isKnownOpenStream(rawUrl)) {
+        return null;
+      }
+      if (
+        rawUrl.includes('commondatastorage.googleapis.com') ||
+        rawUrl.includes('storage.googleapis.com/gtv-videos-bucket')
+      ) {
+        return isDemoVideo ? pickFallbackStream(videoId).streamUrl : null;
+      }
+      return rawUrl;
+    },
+    [isKnownOpenStream]
+  );
+
+  const handleHtml5StreamFailure = useCallback(
     (reason: string) => {
       if (!video) return;
-      const fallback = pickFallbackStream(video.videoId);
-      if (activeStreamUrl !== fallback.streamUrl) {
-        setActiveStreamUrl(fallback.streamUrl);
+
+      // If this is a real searched/linked YouTube video (not an open demo MP4),
+      // switch to the YouTube IFrame engine for the EXACT same videoId instead of playing an unrelated clip.
+      if (!isKnownOpenStream(activeStreamUrl || undefined)) {
+        setPlayerEngine('youtube');
+        setActiveStreamUrl(null);
+        setHasStartedYt(false);
+        setIsBuffering(true);
+        setShowControls(true);
+        setStreamNotice(
+          'Прямой MP4-поток YouTube недоступен без сервера yt-dlp — запущен встроенный плеер выбранного ролика со SponsorBlock.'
+        );
+        return;
+      }
+
+      const candidates = FALLBACK_OPEN_STREAMS.map((s) => s.streamUrl).filter(
+        (u) => u !== activeStreamUrl
+      );
+      if (fallbackIndexRef.current < candidates.length) {
+        const nextUrl = candidates[fallbackIndexRef.current];
+        fallbackIndexRef.current += 1;
+        setActiveStreamUrl(nextUrl);
         setStreamNotice(reason);
       } else {
-        setStreamNotice('Не удалось загрузить видеопоток. Нажмите Play для повтора.');
+        setPlayerEngine('youtube');
+        setActiveStreamUrl(null);
+        setStreamNotice(
+          'Резервный MP4 недоступен — переключено на воспроизведение оригинального YouTube ID.'
+        );
       }
       setIsBuffering(false);
       setIsPlaying(false);
       setShowControls(true);
     },
-    [video, activeStreamUrl]
+    [video, activeStreamUrl, isKnownOpenStream]
   );
 
-  // Fetch SponsorBlock segments and initialize stream whenever video changes
+  // Fetch SponsorBlock segments and initialize stream/engine whenever video changes
   useEffect(() => {
     if (!video) return;
 
@@ -165,14 +326,35 @@ export function CustomVideoPlayer({
     countedSegmentsRef.current = new Set();
     initialSeekDoneRef.current = false;
     hasStreamLoadedRef.current = false;
+    fallbackIndexRef.current = 0;
     setSkipToast(null);
     setOpenMenu(null);
+    setPipError(null);
     setStreamNotice(null);
-    setActiveStreamUrl(video.streamUrl || pickFallbackStream(video.videoId).streamUrl);
-    setIsBuffering(true);
+    setHasStartedYt(false);
+    setIsPlaying(false);
     setCurrentTime(initialTime || 0);
     setDuration(video.duration || 0);
     setLoadingSegments(true);
+
+    const directUrl = normalizeDirectStreamUrl(
+      video.streamUrl,
+      video.videoId,
+      video.isFallbackStream
+    );
+
+    if (directUrl) {
+      setPlayerEngine('html5');
+      setActiveStreamUrl(directUrl);
+      setIsBuffering(true);
+    } else {
+      setPlayerEngine('youtube');
+      setActiveStreamUrl(null);
+      setIsBuffering(true);
+      setStreamNotice(
+        'Загружено выбранное видео YouTube со SponsorBlock. Для чистого MP4-потока подключите FastAPI + yt-dlp в API_CONFIG.BACKEND_URL.'
+      );
+    }
 
     fetchSponsorSegments(video.videoId, video.duration).then((res) => {
       if (cancelled) return;
@@ -181,14 +363,14 @@ export function CustomVideoPlayer({
       setLoadingSegments(false);
     });
 
-    // Watchdog: if stream stalls for > 8s without loading metadata, switch to open fallback stream
+    // Watchdog: if HTML5 direct proxy stream stalls > 8s, switch to YouTube engine for the exact videoId
     const watchdog = window.setTimeout(() => {
-      if (!cancelled && !hasStreamLoadedRef.current) {
-        const fallback = pickFallbackStream(video.videoId);
-        if ((video.streamUrl || '') !== fallback.streamUrl) {
-          setActiveStreamUrl(fallback.streamUrl);
+      if (!cancelled && !hasStreamLoadedRef.current && directUrl) {
+        if (!isKnownOpenStream(directUrl)) {
+          setPlayerEngine('youtube');
+          setActiveStreamUrl(null);
           setStreamNotice(
-            'Прямой поток YouTube не ответил вовремя — включён резервный поток с реальной разметкой SponsorBlock для этого видео.'
+            'Прямой поток YouTube не ответил вовремя — запущен плеер для выбранного ролика со SponsorBlock.'
           );
         }
         setIsBuffering(false);
@@ -200,7 +382,13 @@ export function CustomVideoPlayer({
       cancelled = true;
       window.clearTimeout(watchdog);
     };
-  }, [video?.videoId, video?.streamUrl]);
+  }, [
+    video?.videoId,
+    video?.streamUrl,
+    video?.isFallbackStream,
+    normalizeDirectStreamUrl,
+    isKnownOpenStream,
+  ]);
 
   // Listen to fullscreen changes
   useEffect(() => {
@@ -266,12 +454,257 @@ export function CustomVideoPlayer({
     }, 3500);
   }, []);
 
+  const seekUnified = useCallback(
+    (targetTime: number) => {
+      if (playerEngine === 'youtube') {
+        const yt = ytPlayerRef.current;
+        if (!yt) return;
+        const maxDur = yt.getDuration?.() || duration || 0;
+        const clamped = maxDur > 0 ? Math.max(0, Math.min(maxDur, targetTime)) : Math.max(0, targetTime);
+        yt.seekTo(clamped, true);
+        setCurrentTime(clamped);
+        return;
+      }
+      const el = videoRef.current;
+      if (!el) return;
+      const maxDur = el.duration || duration || 0;
+      const clamped = maxDur > 0 ? Math.max(0, Math.min(maxDur, targetTime)) : Math.max(0, targetTime);
+      el.currentTime = clamped;
+      setCurrentTime(clamped);
+    },
+    [playerEngine, duration]
+  );
+
+  const processPlaybackTick = useCallback(
+    (nowTime: number, totalDur: number) => {
+      if (!video) return;
+
+      // Save watch progress every 2 seconds
+      if (Math.abs(nowTime - lastSavedTickRef.current) >= 2) {
+        lastSavedTickRef.current = nowTime;
+        onProgressUpdate(video, nowTime, totalDur);
+      }
+
+      // SponsorBlock auto-skip check
+      for (const seg of segments) {
+        if (!isCategoryEnabled(seg.category)) continue;
+        if (ignoredSegmentsRef.current.has(seg.uuid)) continue;
+
+        if (nowTime >= seg.start && nowTime < seg.end - 0.35) {
+          seekUnified(seg.end);
+          triggerHaptic('light');
+          showSkipNotification(seg);
+
+          if (!countedSegmentsRef.current.has(seg.uuid)) {
+            countedSegmentsRef.current.add(seg.uuid);
+            onSkipSegment(seg.end - seg.start);
+          }
+          break;
+        }
+      }
+    },
+    [
+      video,
+      segments,
+      isCategoryEnabled,
+      seekUnified,
+      showSkipNotification,
+      onProgressUpdate,
+      onSkipSegment,
+    ]
+  );
+
+  // Keep latest tick handler in a ref so the YT polling interval always sees fresh SponsorBlock segments & settings
+  const processTickRef = useRef(processPlaybackTick);
+  useEffect(() => {
+    processTickRef.current = processPlaybackTick;
+  }, [processPlaybackTick]);
+
+  // Mount & poll YouTube IFrame Player API when playerEngine === 'youtube'
+  useEffect(() => {
+    if (!video || playerEngine !== 'youtube') {
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {
+          // ignore
+        }
+        ytPlayerRef.current = null;
+      }
+      if (ytContainerRef.current) {
+        ytContainerRef.current.innerHTML = '';
+      }
+      return;
+    }
+
+    let cancelled = false;
+    let pollTimer: number | null = null;
+    const container = ytContainerRef.current;
+    if (!container) return;
+
+    container.innerHTML = '';
+    const mountNode = document.createElement('div');
+    mountNode.className = 'h-full w-full';
+    container.appendChild(mountNode);
+
+    loadYouTubeIframeApi()
+      .then((YT) => {
+        if (cancelled || !container.isConnected) return;
+
+        const player = new YT.Player(mountNode, {
+          width: '100%',
+          height: '100%',
+          videoId: video.videoId,
+          playerVars: {
+            autoplay: 1,
+            controls: 0,
+            disablekb: 1,
+            fs: 0,
+            modestbranding: 1,
+            rel: 0,
+            iv_load_policy: 3,
+            playsinline: 1,
+            origin: window.location.origin,
+            start: initialTime > 3 ? Math.floor(initialTime) : 0,
+          },
+          events: {
+            onReady: (event) => {
+              if (cancelled) return;
+              hasStreamLoadedRef.current = true;
+              setIsBuffering(false);
+              const ytDur = event.target.getDuration?.();
+              if (ytDur && Number.isFinite(ytDur) && ytDur > 0) {
+                setDuration(ytDur);
+              }
+              if (isMuted) {
+                event.target.mute();
+              } else {
+                event.target.unMute();
+              }
+              try {
+                event.target.setPlaybackRate(playbackSpeed);
+              } catch {
+                // ignore
+              }
+              try {
+                event.target.playVideo();
+              } catch {
+                // Mobile WebView may require user tap on iframe
+              }
+            },
+            onStateChange: (event) => {
+              if (cancelled) return;
+              const state = event.data;
+              const PLAYING = YT.PlayerState?.PLAYING ?? 1;
+              const PAUSED = YT.PlayerState?.PAUSED ?? 2;
+              const BUFFERING = YT.PlayerState?.BUFFERING ?? 3;
+              const ENDED = YT.PlayerState?.ENDED ?? 0;
+              const CUED = YT.PlayerState?.CUED ?? 5;
+
+              if (state === PLAYING) {
+                hasStreamLoadedRef.current = true;
+                setHasStartedYt(true);
+                setIsPlaying(true);
+                setIsBuffering(false);
+                const ytDur = event.target.getDuration?.();
+                if (ytDur && Number.isFinite(ytDur) && ytDur > 0) {
+                  setDuration(ytDur);
+                }
+              } else if (state === PAUSED) {
+                setIsPlaying(false);
+                setIsBuffering(false);
+                const t = event.target.getCurrentTime?.() || 0;
+                const d = event.target.getDuration?.() || video.duration || 0;
+                onProgressUpdate(video, t, d);
+              } else if (state === BUFFERING) {
+                setIsBuffering(true);
+              } else if (state === ENDED || state === CUED) {
+                setIsPlaying(false);
+                setIsBuffering(false);
+              }
+            },
+            onError: (event) => {
+              if (cancelled) return;
+              hasStreamLoadedRef.current = true;
+              setIsBuffering(false);
+              setIsPlaying(false);
+              setShowControls(true);
+              setStreamNotice(
+                `Владелец видео ограничил встроенное воспроизведение (код ${event.data}). Для просмотра таких роликов подключите свой сервер yt-dlp в API_CONFIG.BACKEND_URL.`
+              );
+            },
+          },
+        });
+
+        ytPlayerRef.current = player;
+
+        pollTimer = window.setInterval(() => {
+          if (cancelled || !ytPlayerRef.current) return;
+          try {
+            const state = ytPlayerRef.current.getPlayerState?.();
+            const nowTime = ytPlayerRef.current.getCurrentTime?.() || 0;
+            const totalDur = ytPlayerRef.current.getDuration?.() || video.duration || 0;
+            const loadedFrac = ytPlayerRef.current.getVideoLoadedFraction?.() || 0;
+            if (totalDur > 0) {
+              setDuration(totalDur);
+              setBufferedEnd(loadedFrac * totalDur);
+            }
+            if (state === 1) {
+              setCurrentTime(nowTime);
+              processTickRef.current(nowTime, totalDur);
+            }
+          } catch {
+            // ignore transient bridge errors
+          }
+        }, 250);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setIsBuffering(false);
+        setShowControls(true);
+        setStreamNotice(
+          'Не удалось загрузить модуль плеера YouTube. Проверьте соединение или подключите сервер yt-dlp.'
+        );
+      });
+
+    return () => {
+      cancelled = true;
+      if (pollTimer) {
+        window.clearInterval(pollTimer);
+      }
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {
+          // ignore
+        }
+        ytPlayerRef.current = null;
+      }
+      if (container) {
+        container.innerHTML = '';
+      }
+    };
+  }, [video?.videoId, playerEngine]);
+
+  // Sync mute state to YT.Player when toggled
+  useEffect(() => {
+    if (playerEngine !== 'youtube' || !ytPlayerRef.current) return;
+    try {
+      if (isMuted) {
+        ytPlayerRef.current.mute();
+      } else {
+        ytPlayerRef.current.unMute();
+      }
+    } catch {
+      // ignore
+    }
+  }, [isMuted, playerEngine]);
+
   const handleUndoSkip = () => {
-    if (!skipToast || !videoRef.current) return;
+    if (!skipToast) return;
     const { segment } = skipToast;
     ignoredSegmentsRef.current.add(segment.uuid);
-    videoRef.current.currentTime = segment.start;
-    setCurrentTime(segment.start);
+    seekUnified(segment.start);
     setSkipToast(null);
     if (toastTimerRef.current) {
       window.clearTimeout(toastTimerRef.current);
@@ -280,6 +713,19 @@ export function CustomVideoPlayer({
   };
 
   const togglePlay = useCallback(() => {
+    if (playerEngine === 'youtube') {
+      const yt = ytPlayerRef.current;
+      if (!yt) return;
+      if (isPlaying) {
+        yt.pauseVideo();
+      } else {
+        yt.playVideo();
+      }
+      setShowControls(true);
+      triggerHaptic('light');
+      return;
+    }
+
     const el = videoRef.current;
     if (!el) return;
     if (el.paused) {
@@ -291,17 +737,31 @@ export function CustomVideoPlayer({
     }
     setShowControls(true);
     triggerHaptic('light');
-  }, []);
+  }, [playerEngine, isPlaying]);
 
-  const seekBy = useCallback((delta: number) => {
-    const el = videoRef.current;
-    if (!el) return;
-    const maxDur = el.duration || duration || 0;
-    const target = Math.max(0, Math.min(maxDur, el.currentTime + delta));
-    el.currentTime = target;
-    setCurrentTime(target);
-    triggerHaptic('light');
-  }, [duration]);
+  const seekBy = useCallback(
+    (delta: number) => {
+      if (playerEngine === 'youtube') {
+        const yt = ytPlayerRef.current;
+        if (!yt) return;
+        const maxDur = yt.getDuration?.() || duration || 0;
+        const cur = yt.getCurrentTime?.() || currentTime;
+        const target = maxDur > 0 ? Math.max(0, Math.min(maxDur, cur + delta)) : Math.max(0, cur + delta);
+        yt.seekTo(target, true);
+        setCurrentTime(target);
+        triggerHaptic('light');
+        return;
+      }
+      const el = videoRef.current;
+      if (!el) return;
+      const maxDur = el.duration || duration || 0;
+      const target = Math.max(0, Math.min(maxDur, el.currentTime + delta));
+      el.currentTime = target;
+      setCurrentTime(target);
+      triggerHaptic('light');
+    },
+    [playerEngine, duration, currentTime]
+  );
 
   const handleZoneTap = (
     side: 'left' | 'right',
@@ -337,7 +797,13 @@ export function CustomVideoPlayer({
 
   const handleSpeedSelect = (speed: PlaybackSpeed) => {
     setPlaybackSpeed(speed);
-    if (videoRef.current) {
+    if (playerEngine === 'youtube') {
+      try {
+        ytPlayerRef.current?.setPlaybackRate(speed);
+      } catch {
+        // ignore
+      }
+    } else if (videoRef.current) {
       videoRef.current.playbackRate = speed;
     }
     setOpenMenu(null);
@@ -345,23 +811,28 @@ export function CustomVideoPlayer({
   };
 
   const handleQualitySelect = (nextQuality: PlaybackQuality) => {
-    const el = videoRef.current;
-    const resumeAt = el ? el.currentTime : currentTime;
-    const wasPlaying = el ? !el.paused : isPlaying;
-
     setQuality(nextQuality);
     setOpenMenu(null);
     triggerHaptic('light');
 
-    if (el) {
-      el.currentTime = resumeAt;
-      if (wasPlaying) {
-        el.play().catch(() => {});
+    if (playerEngine === 'html5') {
+      const el = videoRef.current;
+      if (el) {
+        const resumeAt = el.currentTime;
+        const wasPlaying = !el.paused;
+        el.currentTime = resumeAt;
+        if (wasPlaying) {
+          el.play().catch(() => {});
+        }
       }
     }
   };
 
   const handlePictureInPicture = async () => {
+    if (playerEngine === 'youtube') {
+      setPipError('Режим PiP доступен при прямом MP4-потоке (через сервер yt-dlp).');
+      return;
+    }
     const el = videoRef.current;
     if (!el) return;
     setPipError(null);
@@ -402,14 +873,15 @@ export function CustomVideoPlayer({
 
   const seekFromClientX = (clientX: number) => {
     const bar = timelineRef.current;
-    const el = videoRef.current;
-    if (!bar || !el) return;
+    if (!bar) return;
     const rect = bar.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const total = el.duration || duration || 1;
+    const total =
+      playerEngine === 'youtube'
+        ? ytPlayerRef.current?.getDuration?.() || duration || 1
+        : videoRef.current?.duration || duration || 1;
     const nextTime = ratio * total;
-    el.currentTime = nextTime;
-    setCurrentTime(nextTime);
+    seekUnified(nextTime);
   };
 
   const handleTimeUpdate = () => {
@@ -425,30 +897,7 @@ export function CustomVideoPlayer({
       setBufferedEnd(el.buffered.end(el.buffered.length - 1));
     }
 
-    // Save watch progress every 2 seconds
-    if (Math.abs(nowTime - lastSavedTickRef.current) >= 2) {
-      lastSavedTickRef.current = nowTime;
-      onProgressUpdate(video, nowTime, totalDur);
-    }
-
-    // SponsorBlock auto-skip check
-    for (const seg of segments) {
-      if (!isCategoryEnabled(seg.category)) continue;
-      if (ignoredSegmentsRef.current.has(seg.uuid)) continue;
-
-      if (nowTime >= seg.start && nowTime < seg.end - 0.35) {
-        el.currentTime = seg.end;
-        setCurrentTime(seg.end);
-        triggerHaptic('light');
-        showSkipNotification(seg);
-
-        if (!countedSegmentsRef.current.has(seg.uuid)) {
-          countedSegmentsRef.current.add(seg.uuid);
-          onSkipSegment(seg.end - seg.start);
-        }
-        break;
-      }
-    }
+    processPlaybackTick(nowTime, totalDur);
   };
 
   const handleLoadedMetadata = () => {
@@ -473,10 +922,25 @@ export function CustomVideoPlayer({
   };
 
   const handleClose = () => {
-    const el = videoRef.current;
-    if (el && video) {
-      onProgressUpdate(video, el.currentTime, el.duration || video.duration);
-      el.pause();
+    if (video) {
+      if (playerEngine === 'youtube') {
+        const yt = ytPlayerRef.current;
+        if (yt) {
+          onProgressUpdate(video, yt.getCurrentTime?.() || currentTime, yt.getDuration?.() || video.duration);
+          try {
+            yt.pauseVideo();
+          } catch {
+            // ignore
+          }
+        }
+      } else if (videoRef.current) {
+        onProgressUpdate(
+          video,
+          videoRef.current.currentTime,
+          videoRef.current.duration || video.duration
+        );
+        videoRef.current.pause();
+      }
     }
     onClose();
   };
@@ -486,6 +950,7 @@ export function CustomVideoPlayer({
   const effectiveDuration = duration || video.duration || 1;
   const progressPercent = Math.min(100, Math.max(0, (currentTime / effectiveDuration) * 100));
   const bufferedPercent = Math.min(100, Math.max(0, (bufferedEnd / effectiveDuration) * 100));
+  const allowFirstIframeTap = playerEngine === 'youtube' && !hasStartedYt && !isPlaying;
 
   return (
     <div
@@ -547,60 +1012,73 @@ export function CustomVideoPlayer({
           }
           onClick={isMinimized ? () => onMinimizeChange(false) : undefined}
         >
-          <video
-            ref={videoRef}
-            src={activeStreamUrl}
-            poster={video.thumbnail}
-            playsInline
-            muted={isMuted}
-            preload="auto"
-            onLoadedMetadata={handleLoadedMetadata}
-            onLoadedData={() => {
-              hasStreamLoadedRef.current = true;
-              setIsBuffering(false);
-            }}
-            onPlaying={() => {
-              hasStreamLoadedRef.current = true;
-              setIsBuffering(false);
-              setIsPlaying(true);
-            }}
-            onTimeUpdate={handleTimeUpdate}
-            onPlay={() => {
-              setIsPlaying(true);
-              setIsBuffering(false);
-            }}
-            onPause={() => {
-              setIsPlaying(false);
-              setIsBuffering(false);
-              if (videoRef.current && video) {
-                onProgressUpdate(
-                  video,
-                  videoRef.current.currentTime,
-                  videoRef.current.duration || video.duration
-                );
-              }
-            }}
-            onWaiting={() => {
-              if (hasStreamLoadedRef.current) setIsBuffering(true);
-            }}
-            onCanPlay={() => {
-              hasStreamLoadedRef.current = true;
-              setIsBuffering(false);
-            }}
-            onError={() => {
-              fallbackToOpenStream(
-                'Прокси YouTube заблокировал поток для этого устройства — включён резервный поток со SponsorBlock.'
-              );
-            }}
-            onEnded={() => setIsPlaying(false)}
-            className="h-full w-full object-contain bg-black"
-          />
+          {playerEngine === 'youtube' ? (
+            <div
+              ref={ytContainerRef}
+              className={`h-full w-full bg-black ${isMinimized ? 'pointer-events-none' : ''}`}
+            />
+          ) : (
+            activeStreamUrl && (
+              <video
+                ref={videoRef}
+                src={activeStreamUrl}
+                poster={video.thumbnail || undefined}
+                playsInline
+                muted={isMuted}
+                preload="auto"
+                onLoadedMetadata={handleLoadedMetadata}
+                onLoadedData={() => {
+                  hasStreamLoadedRef.current = true;
+                  setIsBuffering(false);
+                }}
+                onPlaying={() => {
+                  hasStreamLoadedRef.current = true;
+                  setIsBuffering(false);
+                  setIsPlaying(true);
+                }}
+                onTimeUpdate={handleTimeUpdate}
+                onPlay={() => {
+                  setIsPlaying(true);
+                  setIsBuffering(false);
+                }}
+                onPause={() => {
+                  setIsPlaying(false);
+                  setIsBuffering(false);
+                  if (videoRef.current && video) {
+                    onProgressUpdate(
+                      video,
+                      videoRef.current.currentTime,
+                      videoRef.current.duration || video.duration
+                    );
+                  }
+                }}
+                onWaiting={() => {
+                  if (hasStreamLoadedRef.current) setIsBuffering(true);
+                }}
+                onCanPlay={() => {
+                  hasStreamLoadedRef.current = true;
+                  setIsBuffering(false);
+                }}
+                onError={() => {
+                  handleHtml5StreamFailure(
+                    'Прокси YouTube заблокировал поток для этого устройства — включён резервный поток со SponsorBlock.'
+                  );
+                }}
+                onEnded={() => setIsPlaying(false)}
+                className="h-full w-full object-contain bg-black"
+              />
+            )
+          )}
 
           {/* Full Player Interactive Overlay */}
           {!isMinimized && (
             <>
               {/* Left & Right Double-Tap Seek Zones */}
-              <div className="absolute inset-0 flex">
+              <div
+                className={`absolute inset-0 flex ${
+                  allowFirstIframeTap ? 'pointer-events-none' : ''
+                }`}
+              >
                 <div
                   onClick={(e) => handleZoneTap('left', e)}
                   className="w-1/2 h-full relative cursor-pointer"
@@ -1070,12 +1548,18 @@ export function CustomVideoPlayer({
                       <button
                         type="button"
                         onClick={() => {
-                          if (!videoRef.current) return;
                           ignoredSegmentsRef.current.delete(seg.uuid);
                           const previewStart = Math.max(0, seg.start - 2);
-                          videoRef.current.currentTime = previewStart;
-                          setCurrentTime(previewStart);
-                          videoRef.current.play().catch(() => {});
+                          seekUnified(previewStart);
+                          if (playerEngine === 'youtube') {
+                            try {
+                              ytPlayerRef.current?.playVideo();
+                            } catch {
+                              // ignore
+                            }
+                          } else {
+                            videoRef.current?.play().catch(() => {});
+                          }
                           triggerHaptic('light');
                         }}
                         className="shrink-0 rounded-lg bg-white/[0.06] hover:bg-blue-500/20 px-2.5 py-1.5 text-[11px] font-medium text-blue-300 transition-colors whitespace-nowrap"
