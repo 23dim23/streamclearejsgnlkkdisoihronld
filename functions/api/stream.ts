@@ -1,10 +1,9 @@
-// Cloudflare Pages Function: GET /api/stream?url=...
-// Resolves real YouTube video metadata + attempts stream resolution via Piped API on Cloudflare edge.
+// Cloudflare Pages / Worker Function: GET /api/stream?url=...
+// Resolves real YouTube video metadata + attempts stream resolution via Piped API.
 
 const PIPED_INSTANCES = [
-  'https://pipedapi.kavin.rocks',
   'https://api.piped.private.coffee',
-  'https://pipedapi.adminforge.de',
+  'https://pipedapi.kavin.rocks',
 ];
 
 const OPEN_FALLBACK_MP4 =
@@ -37,8 +36,14 @@ export const onRequestGet = async (context: { request: Request }) => {
 
   for (const instance of PIPED_INSTANCES) {
     try {
-      const res = await fetch(`${instance}/streams/${encodeURIComponent(videoId)}`);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4500);
+      const res = await fetch(`${instance}/streams/${encodeURIComponent(videoId)}`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
       if (!res.ok) continue;
+
       const data = (await res.json()) as {
         title?: string;
         uploader?: string;
@@ -50,9 +55,11 @@ export const onRequestGet = async (context: { request: Request }) => {
         videoStreams?: Array<{ url?: string; mimeType?: string; videoOnly?: boolean; quality?: string }>;
       };
 
-      const muxedMp4 = data.videoStreams?.find(
-        (s) => !s.videoOnly && s.url && (s.mimeType?.includes('mp4') || s.quality?.includes('720') || s.quality?.includes('360'))
+      const mp4Streams = (data.videoStreams || []).filter(
+        (s) => !s.videoOnly && s.url && s.mimeType?.includes('mp4')
       );
+      const preferredMp4 =
+        mp4Streams.find((s) => /\d+p/.test(s.quality || '')) || mp4Streams[0];
 
       if (data.title) {
         return new Response(
@@ -65,8 +72,8 @@ export const onRequestGet = async (context: { request: Request }) => {
             publishedAt: data.uploadDate || 'YouTube',
             duration: Number(data.duration) || 360,
             thumbnail: data.thumbnailUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-            streamUrl: muxedMp4?.url || OPEN_FALLBACK_MP4,
-            isDirectStream: Boolean(muxedMp4?.url),
+            streamUrl: preferredMp4?.url || OPEN_FALLBACK_MP4,
+            isDirectStream: Boolean(preferredMp4?.url),
           }),
           {
             headers: { 'content-type': 'application/json; charset=utf-8' },

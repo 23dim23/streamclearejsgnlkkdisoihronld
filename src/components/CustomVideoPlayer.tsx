@@ -25,7 +25,11 @@ import {
   SponsorSegment,
   VideoItem,
 } from '../types/app';
-import { fetchSponsorSegments, formatDuration } from '../services/videoService';
+import {
+  fetchSponsorSegments,
+  formatDuration,
+  pickFallbackStream,
+} from '../services/videoService';
 import { triggerHaptic } from '../utils/telegram';
 
 interface CustomVideoPlayerProps {
@@ -112,6 +116,9 @@ export function CustomVideoPlayer({
   const [openMenu, setOpenMenu] = useState<'speed' | 'quality' | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pipError, setPipError] = useState<string | null>(null);
+  const [activeStreamUrl, setActiveStreamUrl] = useState<string>('');
+  const [streamNotice, setStreamNotice] = useState<string | null>(null);
+  const hasStreamLoadedRef = useRef<boolean>(false);
 
   const [segments, setSegments] = useState<SponsorSegment[]>([]);
   const [segmentsSource, setSegmentsSource] = useState<'api' | 'fallback'>('api');
@@ -132,7 +139,24 @@ export function CustomVideoPlayer({
   const lastSavedTickRef = useRef<number>(0);
   const initialSeekDoneRef = useRef<boolean>(false);
 
-  // Fetch SponsorBlock segments whenever video changes
+  const fallbackToOpenStream = useCallback(
+    (reason: string) => {
+      if (!video) return;
+      const fallback = pickFallbackStream(video.videoId);
+      if (activeStreamUrl !== fallback.streamUrl) {
+        setActiveStreamUrl(fallback.streamUrl);
+        setStreamNotice(reason);
+      } else {
+        setStreamNotice('Не удалось загрузить видеопоток. Нажмите Play для повтора.');
+      }
+      setIsBuffering(false);
+      setIsPlaying(false);
+      setShowControls(true);
+    },
+    [video, activeStreamUrl]
+  );
+
+  // Fetch SponsorBlock segments and initialize stream whenever video changes
   useEffect(() => {
     if (!video) return;
 
@@ -140,8 +164,11 @@ export function CustomVideoPlayer({
     ignoredSegmentsRef.current = new Set();
     countedSegmentsRef.current = new Set();
     initialSeekDoneRef.current = false;
+    hasStreamLoadedRef.current = false;
     setSkipToast(null);
     setOpenMenu(null);
+    setStreamNotice(null);
+    setActiveStreamUrl(video.streamUrl || pickFallbackStream(video.videoId).streamUrl);
     setIsBuffering(true);
     setCurrentTime(initialTime || 0);
     setDuration(video.duration || 0);
@@ -154,10 +181,26 @@ export function CustomVideoPlayer({
       setLoadingSegments(false);
     });
 
+    // Watchdog: if stream stalls for > 8s without loading metadata, switch to open fallback stream
+    const watchdog = window.setTimeout(() => {
+      if (!cancelled && !hasStreamLoadedRef.current) {
+        const fallback = pickFallbackStream(video.videoId);
+        if ((video.streamUrl || '') !== fallback.streamUrl) {
+          setActiveStreamUrl(fallback.streamUrl);
+          setStreamNotice(
+            'Прямой поток YouTube не ответил вовремя — включён резервный поток с реальной разметкой SponsorBlock для этого видео.'
+          );
+        }
+        setIsBuffering(false);
+        setShowControls(true);
+      }
+    }, 8000);
+
     return () => {
       cancelled = true;
+      window.clearTimeout(watchdog);
     };
-  }, [video?.videoId]);
+  }, [video?.videoId, video?.streamUrl]);
 
   // Listen to fullscreen changes
   useEffect(() => {
@@ -411,6 +454,7 @@ export function CustomVideoPlayer({
   const handleLoadedMetadata = () => {
     const el = videoRef.current;
     if (!el || !video) return;
+    hasStreamLoadedRef.current = true;
     if (el.duration && Number.isFinite(el.duration)) {
       setDuration(el.duration);
     }
@@ -423,6 +467,8 @@ export function CustomVideoPlayer({
     setIsBuffering(false);
     el.play().catch(() => {
       setIsPlaying(false);
+      setIsBuffering(false);
+      setShowControls(true);
     });
   };
 
@@ -503,12 +549,21 @@ export function CustomVideoPlayer({
         >
           <video
             ref={videoRef}
-            src={video.streamUrl}
+            src={activeStreamUrl}
             poster={video.thumbnail}
             playsInline
             muted={isMuted}
-            preload="metadata"
+            preload="auto"
             onLoadedMetadata={handleLoadedMetadata}
+            onLoadedData={() => {
+              hasStreamLoadedRef.current = true;
+              setIsBuffering(false);
+            }}
+            onPlaying={() => {
+              hasStreamLoadedRef.current = true;
+              setIsBuffering(false);
+              setIsPlaying(true);
+            }}
             onTimeUpdate={handleTimeUpdate}
             onPlay={() => {
               setIsPlaying(true);
@@ -516,6 +571,7 @@ export function CustomVideoPlayer({
             }}
             onPause={() => {
               setIsPlaying(false);
+              setIsBuffering(false);
               if (videoRef.current && video) {
                 onProgressUpdate(
                   video,
@@ -524,8 +580,18 @@ export function CustomVideoPlayer({
                 );
               }
             }}
-            onWaiting={() => setIsBuffering(true)}
-            onCanPlay={() => setIsBuffering(false)}
+            onWaiting={() => {
+              if (hasStreamLoadedRef.current) setIsBuffering(true);
+            }}
+            onCanPlay={() => {
+              hasStreamLoadedRef.current = true;
+              setIsBuffering(false);
+            }}
+            onError={() => {
+              fallbackToOpenStream(
+                'Прокси YouTube заблокировал поток для этого устройства — включён резервный поток со SponsorBlock.'
+              );
+            }}
             onEnded={() => setIsPlaying(false)}
             className="h-full w-full object-contain bg-black"
           />
@@ -858,6 +924,12 @@ export function CustomVideoPlayer({
         {/* Full Player Details & SponsorBlock Segment Breakdown */}
         {!isMinimized && (
           <div className="p-4 space-y-4 pb-8">
+            {streamNotice && (
+              <div className="rounded-xl bg-blue-500/10 border border-blue-400/25 px-3 py-2 text-xs text-blue-200 leading-relaxed">
+                {streamNotice}
+              </div>
+            )}
+
             {pipError && (
               <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 px-3 py-2 text-xs text-amber-200">
                 {pipError}

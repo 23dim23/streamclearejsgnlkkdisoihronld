@@ -11,14 +11,12 @@ const SUPPORTED_CATEGORIES: SponsorCategory[] = [
 ];
 
 const PIPED_PUBLIC_APIS = [
-  'https://pipedapi.kavin.rocks',
   'https://api.piped.private.coffee',
-  'https://pipedapi.adminforge.de',
+  'https://pipedapi.kavin.rocks',
 ];
 
 const INVIDIOUS_PUBLIC_APIS = [
   'https://inv.nadeko.net',
-  'https://yt.artemislena.eu',
 ];
 
 const FALLBACK_OPEN_STREAMS = [
@@ -39,7 +37,7 @@ const FALLBACK_OPEN_STREAMS = [
   },
 ];
 
-function pickFallbackStream(videoId: string) {
+export function pickFallbackStream(videoId: string) {
   const idx =
     Math.abs((videoId.charCodeAt(0) || 0) + (videoId.charCodeAt(1) || 0)) %
     FALLBACK_OPEN_STREAMS.length;
@@ -401,7 +399,7 @@ export async function fetchVideoStream(
   for (const instance of PIPED_PUBLIC_APIS) {
     try {
       const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 4000);
+      const timer = window.setTimeout(() => controller.abort(), 3500);
       const res = await fetch(`${instance}/streams/${encodeURIComponent(extractedId)}`, {
         signal: controller.signal,
       });
@@ -413,12 +411,19 @@ export async function fetchVideoStream(
         uploader?: string;
         duration?: number;
         thumbnailUrl?: string;
-        videoStreams?: Array<{ url?: string; mimeType?: string; videoOnly?: boolean }>;
+        videoStreams?: Array<{
+          url?: string;
+          mimeType?: string;
+          videoOnly?: boolean;
+          quality?: string;
+        }>;
       };
 
-      const muxed = data.videoStreams?.find(
+      const mp4Streams = (data.videoStreams || []).filter(
         (s) => !s.videoOnly && s.url && s.mimeType?.includes('mp4')
       );
+      const muxed =
+        mp4Streams.find((s) => /\d+p/.test(s.quality || '')) || mp4Streams[0];
       if (muxed?.url) {
         return {
           videoId: extractedId,
