@@ -492,6 +492,190 @@ export async function fetchVideoStream(
   };
 }
 
+export async function fetchRelatedVideos(
+  currentVideo: VideoItem
+): Promise<VideoItem[]> {
+  const vid = currentVideo.videoId;
+  const isDemo = DEMO_VIDEOS.some((d) => d.videoId === vid);
+
+  // 1. Custom FastAPI + yt-dlp backend if configured
+  if (!API_CONFIG.USE_MOCK_DATA && API_CONFIG.BACKEND_URL.trim()) {
+    try {
+      const base = API_CONFIG.BACKEND_URL.replace(/\/$/, '');
+      const res = await fetch(`${base}/api/related?v=${encodeURIComponent(vid)}`);
+      if (res.ok) {
+        const data = await res.json();
+        const rawItems = Array.isArray(data.items) ? data.items : Array.isArray(data) ? data : [];
+        const mapped = rawItems
+          .filter((it: Record<string, unknown>) => String(it.videoId || '') !== vid)
+          .slice(0, 12)
+          .map((item: Record<string, unknown>) => ({
+            videoId: String(item.videoId || ''),
+            title: String(item.title || 'Видео YouTube'),
+            channelId: String(item.channelId || `UC_${item.videoId}`),
+            channelName: String(item.channelName || 'YouTube Канал'),
+            channelAvatar: String(item.channelName || 'YT').slice(0, 2).toUpperCase(),
+            channelAccent: '#3B82F6',
+            views: String(item.views || 'YouTube'),
+            publishedAt: String(item.publishedAt || 'YouTube'),
+            duration: Number(item.duration) || 360,
+            thumbnail: String(item.thumbnail || ''),
+            streamUrl: String(item.streamUrl || ''),
+            category: currentVideo.category || 'Технологии',
+            description: String(item.description || 'Рекомендация YouTube.'),
+          }));
+        if (mapped.length > 0) return mapped;
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // 2. Cloudflare Worker / Pages Function (/api/related)
+  if (!isDemo) {
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 5000);
+      const edgeRes = await fetch(
+        `/api/related?v=${encodeURIComponent(vid)}&title=${encodeURIComponent(
+          currentVideo.title
+        )}`,
+        { signal: controller.signal }
+      );
+      window.clearTimeout(timer);
+
+      if (edgeRes.ok) {
+        const contentType = edgeRes.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = (await edgeRes.json()) as {
+            items?: Array<{
+              videoId: string;
+              title: string;
+              channelId: string;
+              channelName: string;
+              views: string;
+              publishedAt: string;
+              duration: number;
+              thumbnail: string;
+            }>;
+          };
+          if (Array.isArray(data.items) && data.items.length > 0) {
+            return data.items
+              .filter((it) => it.videoId !== vid)
+              .slice(0, 12)
+              .map((item) => ({
+                videoId: item.videoId,
+                title: item.title,
+                channelId: item.channelId,
+                channelName: item.channelName,
+                channelAvatar: item.channelName.slice(0, 2).toUpperCase() || 'YT',
+                channelAccent: '#06B6D4',
+                views: item.views,
+                publishedAt: item.publishedAt,
+                duration: item.duration || 360,
+                thumbnail: item.thumbnail,
+                streamUrl: '',
+                category: currentVideo.category || 'Технологии',
+                description: `Похожее видео YouTube (${item.videoId}) со SponsorBlock.`,
+              }));
+          }
+        }
+      }
+    } catch {
+      // fall through to Piped/search
+    }
+  }
+
+  // 3. Public Piped relatedStreams
+  if (!isDemo) {
+    for (const instance of PIPED_PUBLIC_APIS) {
+      try {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 3500);
+        const res = await fetch(`${instance}/streams/${encodeURIComponent(vid)}`, {
+          signal: controller.signal,
+        });
+        window.clearTimeout(timer);
+        if (!res.ok) continue;
+
+        const data = (await res.json()) as {
+          relatedStreams?: Array<{
+            url?: string;
+            type?: string;
+            title?: string;
+            thumbnail?: string;
+            uploaderName?: string;
+            uploaderUrl?: string;
+            uploadedDate?: string;
+            duration?: number;
+            views?: number;
+          }>;
+        };
+
+        const mapped = (data.relatedStreams || [])
+          .filter((it) => it.url && (it.type === 'stream' || !it.type))
+          .map((it) => {
+            const relId =
+              extractYouTubeVideoId(
+                it.url?.includes('watch') ? `https://youtube.com${it.url}` : it.url || ''
+              ) || (it.url || '').replace('/watch?v=', '').slice(0, 11);
+            const channelName = it.uploaderName || 'YouTube Канал';
+            return {
+              videoId: relId,
+              title: it.title || 'Видео YouTube',
+              channelId: it.uploaderUrl?.split('/').pop() || `UC_${relId}`,
+              channelName,
+              channelAvatar: channelName.slice(0, 2).toUpperCase(),
+              channelAccent: '#8B5CF6',
+              views: it.views ? `${it.views.toLocaleString('ru-RU')} просм.` : 'YouTube',
+              publishedAt: it.uploadedDate || 'YouTube',
+              duration: Number(it.duration) || 360,
+              thumbnail: it.thumbnail || `https://i.ytimg.com/vi/${relId}/hqdefault.jpg`,
+              streamUrl: '',
+              category: currentVideo.category || 'Технологии',
+              description: `Рекомендованное видео YouTube (${relId}).`,
+            };
+          })
+          .filter((v) => /^[a-zA-Z0-9_-]{11}$/.test(v.videoId) && v.videoId !== vid)
+          .slice(0, 12);
+
+        if (mapped.length > 0) return mapped;
+      } catch {
+        // try next Piped instance
+      }
+    }
+  }
+
+  // 4. Keyword search fallback (works across search API or local catalog)
+  if (!isDemo) {
+    const cleanTopic = currentVideo.title
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length > 2)
+      .slice(0, 4)
+      .join(' ');
+    const querySeed = cleanTopic || currentVideo.channelName;
+    if (querySeed) {
+      try {
+        const searchRes = await searchYouTubeVideos(querySeed);
+        const filtered = searchRes.videos.filter((v) => v.videoId !== vid).slice(0, 10);
+        if (filtered.length > 0) return filtered;
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // 5. Curated demo catalog recommendations (matching category first)
+  const sameCategory = DEMO_VIDEOS.filter(
+    (v) => v.videoId !== vid && v.category === currentVideo.category
+  );
+  const others = DEMO_VIDEOS.filter(
+    (v) => v.videoId !== vid && v.category !== currentVideo.category
+  );
+  return [...sameCategory, ...others];
+}
+
 function buildFallbackSegments(): SponsorSegment[] {
   return [
     {

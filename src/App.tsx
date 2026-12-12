@@ -305,6 +305,7 @@ function ClearStreamApp() {
             setActiveVideo(null);
             setIsPlayerMinimized(false);
           }}
+          onSelectVideo={handleOpenVideo}
           onToggleSave={toggleWatchLater}
           onToggleSubscribe={toggleSubscription}
           onSkipSegment={addSavedTime}

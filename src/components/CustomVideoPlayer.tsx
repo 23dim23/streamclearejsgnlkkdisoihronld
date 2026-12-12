@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ExternalLink,
   FastForward,
+  ListVideo,
   Loader2,
   Maximize2,
   Minimize2,
@@ -12,6 +13,7 @@ import {
   Play,
   RotateCcw,
   ShieldCheck,
+  SkipForward,
   UserCheck,
   UserPlus,
   Volume2,
@@ -29,7 +31,9 @@ import {
 import { DEMO_VIDEOS } from '../data/mockVideos';
 import {
   FALLBACK_OPEN_STREAMS,
+  fetchRelatedVideos,
   fetchSponsorSegments,
+  fetchVideoStream,
   formatDuration,
   pickFallbackStream,
 } from '../services/videoService';
@@ -48,6 +52,7 @@ interface CustomVideoPlayerProps {
   isSubscribed: boolean;
   onMinimizeChange: (minimized: boolean) => void;
   onClose: () => void;
+  onSelectVideo: (video: VideoItem) => void;
   onToggleSave: (video: VideoItem) => void;
   onToggleSubscribe: (video: VideoItem) => void;
   onSkipSegment: (durationSeconds: number) => void;
@@ -205,6 +210,7 @@ export function CustomVideoPlayer({
   isSubscribed,
   onMinimizeChange,
   onClose,
+  onSelectVideo,
   onToggleSave,
   onToggleSubscribe,
   onSkipSegment,
@@ -214,6 +220,7 @@ export function CustomVideoPlayer({
   const ytContainerRef = useRef<HTMLDivElement | null>(null);
   const ytPlayerRef = useRef<YouTubePlayerInstance | null>(null);
   const playerShellRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
 
   const [playerEngine, setPlayerEngine] = useState<'html5' | 'youtube'>('html5');
@@ -239,6 +246,13 @@ export function CustomVideoPlayer({
   const [segments, setSegments] = useState<SponsorSegment[]>([]);
   const [segmentsSource, setSegmentsSource] = useState<'api' | 'fallback'>('api');
   const [loadingSegments, setLoadingSegments] = useState(false);
+
+  const [relatedVideos, setRelatedVideos] = useState<VideoItem[]>([]);
+  const [loadingRelated, setLoadingRelated] = useState(false);
+  const [openingRelatedId, setOpeningRelatedId] = useState<string | null>(null);
+  const [autoplayNext, setAutoplayNext] = useState(true);
+  const [videoEnded, setVideoEnded] = useState(false);
+  const [nextCountdown, setNextCountdown] = useState<number | null>(null);
 
   const [skipToast, setSkipToast] = useState<SkipToastState | null>(null);
   const [seekFeedback, setSeekFeedback] = useState<{
@@ -341,9 +355,14 @@ export function CustomVideoPlayer({
     setIsPseudoFullscreen(false);
     setHasStartedYt(false);
     setIsPlaying(false);
+    setVideoEnded(false);
+    setNextCountdown(null);
+    setOpeningRelatedId(null);
     setCurrentTime(initialTime || 0);
     setDuration(video.duration || 0);
     setLoadingSegments(true);
+    setLoadingRelated(true);
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
 
     const directUrl = normalizeDirectStreamUrl(
       video.streamUrl,
@@ -369,6 +388,12 @@ export function CustomVideoPlayer({
       setSegments(res.segments);
       setSegmentsSource(res.source);
       setLoadingSegments(false);
+    });
+
+    fetchRelatedVideos(video).then((items) => {
+      if (cancelled) return;
+      setRelatedVideos(items);
+      setLoadingRelated(false);
     });
 
     // Watchdog: if HTML5 direct proxy stream stalls > 8s, switch to YouTube engine for the exact videoId
@@ -619,6 +644,8 @@ export function CustomVideoPlayer({
                 setHasStartedYt(true);
                 setIsPlaying(true);
                 setIsBuffering(false);
+                setVideoEnded(false);
+                setNextCountdown(null);
                 const ytDur = event.target.getDuration?.();
                 if (ytDur && Number.isFinite(ytDur) && ytDur > 0) {
                   setDuration(ytDur);
@@ -631,7 +658,11 @@ export function CustomVideoPlayer({
                 onProgressUpdate(video, t, d);
               } else if (state === BUFFERING) {
                 setIsBuffering(true);
-              } else if (state === ENDED || state === CUED) {
+              } else if (state === ENDED) {
+                setIsPlaying(false);
+                setIsBuffering(false);
+                handleVideoEndedRef.current();
+              } else if (state === CUED) {
                 setIsPlaying(false);
                 setIsBuffering(false);
               }
@@ -1069,6 +1100,59 @@ export function CustomVideoPlayer({
     }
   }, [video, isPlaying, playerEngine, seekBy, seekUnified]);
 
+  const handlePlayRelated = useCallback(
+    async (item: VideoItem) => {
+      setNextCountdown(null);
+      setVideoEnded(false);
+      setOpeningRelatedId(item.videoId);
+      triggerHaptic('light');
+      try {
+        if (item.streamUrl) {
+          onSelectVideo(item);
+        } else {
+          const resolved = await fetchVideoStream(item.videoId, item);
+          onSelectVideo(resolved);
+        }
+      } catch {
+        onSelectVideo({ ...item, streamUrl: '', isFallbackStream: true });
+      } finally {
+        setOpeningRelatedId(null);
+      }
+    },
+    [onSelectVideo]
+  );
+
+  const handleVideoEnded = useCallback(() => {
+    setIsPlaying(false);
+    setIsBuffering(false);
+    setVideoEnded(true);
+    setShowControls(true);
+    if (autoplayNext && relatedVideos.length > 0 && !isMinimized) {
+      setNextCountdown(5);
+    }
+  }, [autoplayNext, relatedVideos.length, isMinimized]);
+
+  const handleVideoEndedRef = useRef(handleVideoEnded);
+  useEffect(() => {
+    handleVideoEndedRef.current = handleVideoEnded;
+  }, [handleVideoEnded]);
+
+  useEffect(() => {
+    if (nextCountdown === null) return;
+    if (nextCountdown <= 0) {
+      const nextItem = relatedVideos[0];
+      setNextCountdown(null);
+      if (nextItem) {
+        handlePlayRelated(nextItem);
+      }
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setNextCountdown((c) => (c !== null ? c - 1 : null));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [nextCountdown, relatedVideos, handlePlayRelated]);
+
   if (!video) return null;
 
   const effectiveDuration = duration || video.duration || 1;
@@ -1091,6 +1175,7 @@ export function CustomVideoPlayer({
       }
     >
       <div
+        ref={scrollContainerRef}
         className={
           isMinimized
             ? 'w-full rounded-2xl bg-[#151A24]/95 backdrop-blur-xl border border-white/[0.1] shadow-2xl overflow-hidden flex items-center gap-2.5 p-2'
@@ -1171,11 +1256,15 @@ export function CustomVideoPlayer({
                   hasStreamLoadedRef.current = true;
                   setIsBuffering(false);
                   setIsPlaying(true);
+                  setVideoEnded(false);
+                  setNextCountdown(null);
                 }}
                 onTimeUpdate={handleTimeUpdate}
                 onPlay={() => {
                   setIsPlaying(true);
                   setIsBuffering(false);
+                  setVideoEnded(false);
+                  setNextCountdown(null);
                 }}
                 onPause={() => {
                   setIsPlaying(false);
@@ -1200,7 +1289,7 @@ export function CustomVideoPlayer({
                     'Прокси YouTube заблокировал поток для этого устройства — включён резервный поток со SponsorBlock.'
                   );
                 }}
-                onEnded={() => setIsPlaying(false)}
+                onEnded={handleVideoEnded}
                 className="h-full w-full object-contain bg-black"
               />
             )
@@ -1249,8 +1338,83 @@ export function CustomVideoPlayer({
                 </div>
               )}
 
+              {/* End-of-Video "Up Next" Card Overlay */}
+              {videoEnded && relatedVideos[0] && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute inset-0 z-30 flex items-center justify-center bg-black/85 backdrop-blur-md p-4"
+                >
+                  <div className="w-full max-w-[340px] rounded-2xl bg-[#151A24] border border-white/10 p-3 space-y-2.5 shadow-2xl">
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-cyan-300">
+                      <span className="inline-flex items-center gap-1.5">
+                        <SkipForward className="h-3.5 w-3.5" />
+                        {nextCountdown !== null
+                          ? `Следующее видео через ${nextCountdown}с`
+                          : 'Следующее видео'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNextCountdown(null);
+                          setVideoEnded(false);
+                          seekUnified(0);
+                          if (playerEngine === 'youtube') {
+                            ytPlayerRef.current?.playVideo();
+                          } else {
+                            videoRef.current?.play().catch(() => {});
+                          }
+                        }}
+                        className="text-slate-400 hover:text-white transition-colors"
+                      >
+                        Повторить
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-2.5">
+                      {relatedVideos[0].thumbnail ? (
+                        <img
+                          src={relatedVideos[0].thumbnail}
+                          alt={relatedVideos[0].title}
+                          className="w-24 aspect-video rounded-lg object-cover bg-slate-800 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-24 aspect-video rounded-lg bg-slate-800 shrink-0" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-semibold text-slate-100 line-clamp-2 leading-snug">
+                          {relatedVideos[0].title}
+                        </p>
+                        <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                          {relatedVideos[0].channelName}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handlePlayRelated(relatedVideos[0])}
+                        className="flex-1 min-h-[38px] rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                        <span>Смотреть сейчас</span>
+                      </button>
+                      {nextCountdown !== null && (
+                        <button
+                          type="button"
+                          onClick={() => setNextCountdown(null)}
+                          className="min-h-[38px] px-3 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 text-xs font-medium transition-colors"
+                        >
+                          Отмена
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Center Play/Pause Button */}
-              {showControls && !isBuffering && (
+              {showControls && !isBuffering && !videoEnded && (
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                   <button
                     type="button"
@@ -1741,6 +1905,98 @@ export function CustomVideoPlayer({
               <p className="text-xs leading-relaxed text-slate-300">
                 {video.description}
               </p>
+            </div>
+
+            {/* Related / Recommended Videos Feed */}
+            <div className="space-y-3 pt-1">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ListVideo className="h-4 w-4 text-blue-400" />
+                  <h3 className="text-sm font-semibold text-slate-100">
+                    Похожие видео
+                  </h3>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAutoplayNext((prev) => !prev);
+                    triggerHaptic('light');
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium border transition-colors ${
+                    autoplayNext
+                      ? 'bg-blue-500/15 border-blue-400/35 text-blue-300'
+                      : 'bg-white/[0.04] border-white/[0.08] text-slate-400'
+                  }`}
+                >
+                  <SkipForward className="h-3 w-3" />
+                  <span>Автопереход: {autoplayNext ? 'вкл' : 'выкл'}</span>
+                </button>
+              </div>
+
+              {loadingRelated ? (
+                <div className="flex items-center gap-2 rounded-2xl bg-[#151A24] border border-white/[0.06] px-3.5 py-4 text-xs text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin text-blue-400 shrink-0" />
+                  <span>Подбираем похожие ролики...</span>
+                </div>
+              ) : relatedVideos.length > 0 ? (
+                <div className="space-y-2.5">
+                  {relatedVideos.map((item) => {
+                    const isOpening = openingRelatedId === item.videoId;
+                    return (
+                      <button
+                        key={item.videoId}
+                        type="button"
+                        onClick={() => handlePlayRelated(item)}
+                        disabled={isOpening}
+                        className="w-full text-left flex gap-3 rounded-2xl bg-[#151A24] hover:bg-[#1A202C] border border-white/[0.06] p-2 transition-colors group"
+                      >
+                        <div className="relative w-36 aspect-video rounded-xl overflow-hidden bg-slate-900 shrink-0">
+                          {item.thumbnail ? (
+                            <img
+                              src={item.thumbnail}
+                              alt={item.title}
+                              loading="lazy"
+                              className="h-full w-full object-cover group-hover:scale-[1.03] transition-transform duration-200"
+                            />
+                          ) : (
+                            <div className="h-full w-full flex items-center justify-center bg-slate-800 text-slate-500">
+                              <Play className="h-5 w-5" />
+                            </div>
+                          )}
+                          <span className="absolute bottom-1 right-1 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white tabular-nums">
+                            {formatDuration(item.duration)}
+                          </span>
+                          {isOpening && (
+                            <div className="absolute inset-0 bg-black/60 flex items-center justify-center">
+                              <Loader2 className="h-5 w-5 animate-spin text-blue-400" />
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="min-w-0 flex-1 py-0.5 flex flex-col justify-between">
+                          <p className="text-xs font-semibold text-slate-100 line-clamp-2 leading-snug group-hover:text-blue-300 transition-colors">
+                            {item.title}
+                          </p>
+                          <div className="space-y-0.5">
+                            <p className="text-[11px] font-medium text-slate-400 truncate">
+                              {item.channelName}
+                            </p>
+                            <p className="text-[10px] text-slate-500 truncate">
+                              {item.views}
+                              {item.publishedAt ? ` · ${item.publishedAt}` : ''}
+                            </p>
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="rounded-2xl bg-[#151A24] border border-white/[0.06] p-4 text-xs text-slate-400 text-center">
+                  Похожие видео не найдены. Попробуйте воспользоваться поиском на главной вкладке.
+                </div>
+              )}
             </div>
           </div>
         )}

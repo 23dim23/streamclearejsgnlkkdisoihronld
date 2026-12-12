@@ -1,3 +1,4 @@
+import { onRequestGet as handleRelatedGet } from '../functions/api/related';
 import { onRequestGet as handleSearchGet } from '../functions/api/search';
 import { onRequestGet as handleStreamGet } from '../functions/api/stream';
 
@@ -10,6 +11,10 @@ interface WorkerEnv {
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
+
+    if (url.pathname === '/api/related') {
+      return handleRelatedGet({ request });
+    }
 
     if (url.pathname === '/api/search') {
       return handleSearchGet({ request });
