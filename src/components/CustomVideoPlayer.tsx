@@ -1965,12 +1965,21 @@ export function CustomVideoPlayer({
               <h1 className="text-lg font-bold leading-snug text-slate-100">
                 {video.title}
               </h1>
-              <div className="mt-1.5 flex items-center gap-2 text-xs text-slate-400">
+              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-400">
                 <span>{video.views}</span>
                 <span aria-hidden="true">·</span>
                 <span>{video.publishedAt}</span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono text-slate-300">{quality}</span>
+                <span
+                  className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${
+                    playerEngine === 'html5'
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/25'
+                      : 'bg-amber-500/15 text-amber-300 border border-amber-500/25'
+                  }`}
+                >
+                  {playerEngine === 'html5' ? 'Прямой MP4' : 'YouTube-плеер'}
+                </span>
               </div>
             </div>
 

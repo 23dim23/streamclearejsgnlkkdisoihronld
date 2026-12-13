@@ -29,6 +29,21 @@ export default {
       return handleTunnelProxyGet({ request });
     }
 
-    return env.ASSETS.fetch(request);
+    const assetResponse = await env.ASSETS.fetch(request);
+    const contentType = assetResponse.headers.get('content-type') || '';
+    if (
+      contentType.includes('text/html') ||
+      url.pathname === '/pinggy-sw.js'
+    ) {
+      const headers = new Headers(assetResponse.headers);
+      headers.set('cache-control', 'no-cache, no-store, must-revalidate');
+      return new Response(assetResponse.body, {
+        status: assetResponse.status,
+        statusText: assetResponse.statusText,
+        headers,
+      });
+    }
+
+    return assetResponse;
   },
 };
