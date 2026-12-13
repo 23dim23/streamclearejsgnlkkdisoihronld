@@ -37,6 +37,7 @@ import {
   formatDuration,
   pickFallbackStream,
 } from '../services/videoService';
+import { getCustomBackendUrl } from '../config/api';
 import {
   openInExternalBrowser,
   requestTelegramFullscreen,
@@ -275,6 +276,7 @@ export function CustomVideoPlayer({
   const tapTimerRef = useRef<number | null>(null);
   const lastTapRef = useRef<{ time: number; side: 'left' | 'right' } | null>(null);
   const lastSavedTickRef = useRef<number>(0);
+  const lastSkippedRef = useRef<{ uuid: string; at: number } | null>(null);
   const initialSeekDoneRef = useRef<boolean>(false);
   const fallbackIndexRef = useRef<number>(0);
 
@@ -396,7 +398,8 @@ export function CustomVideoPlayer({
       setStreamNotice(null);
     }
 
-    fetchSponsorSegments(video.videoId, video.duration).then((res) => {
+    const isDemoVideo = DEMO_VIDEOS.some((d) => d.videoId === video.videoId);
+    fetchSponsorSegments(video.videoId, video.duration, isDemoVideo).then((res) => {
       if (cancelled) return;
       setSegments(res.segments);
       setSegmentsSource(res.source);
@@ -537,11 +540,20 @@ export function CustomVideoPlayer({
       }
 
       // SponsorBlock auto-skip check
+      const nowMs = Date.now();
       for (const seg of segments) {
         if (!isCategoryEnabled(seg.category)) continue;
         if (ignoredSegmentsRef.current.has(seg.uuid)) continue;
+        if (
+          lastSkippedRef.current &&
+          lastSkippedRef.current.uuid === seg.uuid &&
+          nowMs - lastSkippedRef.current.at < 1500
+        ) {
+          continue;
+        }
 
-        if (nowTime >= seg.start && nowTime < seg.end - 0.35) {
+        if (nowTime >= Math.max(0, seg.start - 0.15) && nowTime < seg.end - 0.15) {
+          lastSkippedRef.current = { uuid: seg.uuid, at: nowMs };
           seekUnified(seg.end);
           triggerHaptic('light');
           showSkipNotification(seg);
@@ -1232,9 +1244,12 @@ export function CustomVideoPlayer({
   const progressPercent = Math.min(100, Math.max(0, (currentTime / effectiveDuration) * 100));
   const bufferedPercent = Math.min(100, Math.max(0, (bufferedEnd / effectiveDuration) * 100));
   const allowFirstIframeTap = playerEngine === 'youtube' && !hasStartedYt && !isPlaying;
+  const customBackend = getCustomBackendUrl();
   const externalBrowserUrl =
     typeof window !== 'undefined'
-      ? `${window.location.origin}/?v=${encodeURIComponent(video.videoId)}&t=${Math.floor(currentTime)}`
+      ? `${window.location.origin}/?v=${encodeURIComponent(video.videoId)}&t=${Math.floor(currentTime)}${
+          customBackend ? `&backend=${encodeURIComponent(customBackend)}` : ''
+        }`
       : `https://www.youtube.com/watch?v=${encodeURIComponent(video.videoId)}`;
 
   return (
@@ -1243,7 +1258,7 @@ export function CustomVideoPlayer({
         isMinimized
           ? 'fixed bottom-[68px] left-1/2 -translate-x-1/2 z-40 w-[calc(100%-16px)] max-w-[464px]'
           : isPseudoFullscreen
-          ? 'fixed inset-0 z-[100] flex justify-center bg-black'
+          ? 'fixed inset-0 w-screen h-[100dvh] z-[100] bg-black overflow-hidden'
           : 'fixed inset-0 z-50 flex justify-center bg-[#0B0E14]/95 backdrop-blur-md'
       }
     >
@@ -1253,7 +1268,7 @@ export function CustomVideoPlayer({
           isMinimized
             ? 'w-full rounded-2xl bg-[#151A24]/95 backdrop-blur-xl border border-white/[0.1] shadow-2xl overflow-hidden flex items-center gap-2.5 p-2'
             : isPseudoFullscreen
-            ? 'w-full h-full flex flex-col justify-center bg-black overflow-hidden'
+            ? 'w-full h-full bg-black overflow-hidden'
             : 'w-full max-w-[480px] h-full flex flex-col bg-[#0B0E14] border-x border-white/[0.06] overflow-y-auto no-scrollbar'
         }
       >
@@ -1300,8 +1315,8 @@ export function CustomVideoPlayer({
           className={
             isMinimized
               ? 'relative w-24 aspect-video rounded-xl overflow-hidden bg-black shrink-0 cursor-pointer'
-              : isPseudoFullscreen
-              ? 'relative w-full h-full bg-black shrink-0 select-none overflow-hidden flex items-center justify-center'
+              : isFullscreen
+              ? 'relative w-full h-full bg-black shrink-0 select-none overflow-hidden'
               : 'relative w-full aspect-video bg-black shrink-0 select-none overflow-hidden'
           }
           onClick={isMinimized ? () => onMinimizeChange(false) : undefined}
@@ -1309,7 +1324,9 @@ export function CustomVideoPlayer({
           {playerEngine === 'youtube' ? (
             <div
               ref={ytContainerRef}
-              className={`h-full w-full bg-black ${isMinimized ? 'pointer-events-none' : ''}`}
+              className={`absolute inset-0 w-full h-full bg-black yt-player-host ${
+                isMinimized ? 'pointer-events-none' : ''
+              }`}
             />
           ) : (
             activeStreamUrl && (
@@ -1359,11 +1376,11 @@ export function CustomVideoPlayer({
                 }}
                 onError={() => {
                   handleHtml5StreamFailure(
-                    'Прокси YouTube заблокировал поток для этого устройства — включён резервный поток со SponsorBlock.'
+                    'Запущен встроенный плеер для выбранного ролика со SponsorBlock.'
                   );
                 }}
                 onEnded={handleVideoEnded}
-                className="h-full w-full object-contain bg-black"
+                className="absolute inset-0 h-full w-full object-contain bg-black"
               />
             )
           )}
@@ -1979,53 +1996,61 @@ export function CustomVideoPlayer({
               </div>
 
               <div className="mt-3 space-y-2">
-                {segments.map((seg) => {
-                  const meta = CATEGORY_META[seg.category];
-                  const active = isCategoryEnabled(seg.category);
-                  return (
-                    <div
-                      key={seg.uuid}
-                      className="flex items-center justify-between gap-2 rounded-xl bg-[#0B0E14]/70 border border-white/[0.05] px-3 py-2"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span
-                          className={`h-2.5 w-2.5 rounded-full shrink-0 ${meta.colorClass}`}
-                        />
-                        <div className="min-w-0">
-                          <p className="text-xs font-medium text-slate-200 truncate">
-                            {meta.label}
-                          </p>
-                          <p className="font-mono text-[11px] text-slate-400 tabular-nums">
-                            {formatDuration(seg.start)} – {formatDuration(seg.end)} ·{' '}
-                            {active ? 'Автопропуск вкл.' : 'Отключено в настройках'}
-                          </p>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          ignoredSegmentsRef.current.delete(seg.uuid);
-                          const previewStart = Math.max(0, seg.start - 2);
-                          seekUnified(previewStart);
-                          if (playerEngine === 'youtube') {
-                            try {
-                              ytPlayerRef.current?.playVideo();
-                            } catch {
-                              // ignore
-                            }
-                          } else {
-                            videoRef.current?.play().catch(() => {});
-                          }
-                          triggerHaptic('light');
-                        }}
-                        className="shrink-0 rounded-lg bg-white/[0.06] hover:bg-blue-500/20 px-2.5 py-1.5 text-[11px] font-medium text-blue-300 transition-colors whitespace-nowrap"
+                {segments.length === 0 ? (
+                  <div className="rounded-xl bg-[#0B0E14]/70 border border-white/[0.05] px-3 py-2.5 text-xs text-slate-400">
+                    {loadingSegments
+                      ? 'Загрузка разметки SponsorBlock...'
+                      : 'В базе sponsor.ajay.app для этого видео пока нет отмеченных рекламных вставок.'}
+                  </div>
+                ) : (
+                  segments.map((seg) => {
+                    const meta = CATEGORY_META[seg.category];
+                    const active = isCategoryEnabled(seg.category);
+                    return (
+                      <div
+                        key={seg.uuid}
+                        className="flex items-center justify-between gap-2 rounded-xl bg-[#0B0E14]/70 border border-white/[0.05] px-3 py-2"
                       >
-                        Тест за 2с
-                      </button>
-                    </div>
-                  );
-                })}
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span
+                            className={`h-2.5 w-2.5 rounded-full shrink-0 ${meta.colorClass}`}
+                          />
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium text-slate-200 truncate">
+                              {meta.label}
+                            </p>
+                            <p className="font-mono text-[11px] text-slate-400 tabular-nums">
+                              {formatDuration(seg.start)} – {formatDuration(seg.end)} ·{' '}
+                              {active ? 'Автопропуск вкл.' : 'Отключено в настройках'}
+                            </p>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            ignoredSegmentsRef.current.delete(seg.uuid);
+                            const previewStart = Math.max(0, seg.start - 2);
+                            seekUnified(previewStart);
+                            if (playerEngine === 'youtube') {
+                              try {
+                                ytPlayerRef.current?.playVideo();
+                              } catch {
+                                // ignore
+                              }
+                            } else {
+                              videoRef.current?.play().catch(() => {});
+                            }
+                            triggerHaptic('light');
+                          }}
+                          className="shrink-0 rounded-lg bg-white/[0.06] hover:bg-blue-500/20 px-2.5 py-1.5 text-[11px] font-medium text-blue-300 transition-colors whitespace-nowrap"
+                        >
+                          Тест за 2с
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
               </div>
             </div>
 

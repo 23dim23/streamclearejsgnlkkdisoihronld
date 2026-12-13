@@ -1,16 +1,26 @@
+import { useState } from 'react';
 import { User } from 'firebase/auth';
 import {
+  AlertCircle,
+  CheckCircle2,
   Cloud,
   CloudOff,
   Crown,
   Loader2,
   LogIn,
   LogOut,
+  RotateCcw,
+  Server,
   ShieldCheck,
   Sparkles,
   Star,
   Timer,
 } from 'lucide-react';
+import {
+  getCustomBackendUrl,
+  normalizeAndValidateBackendUrl,
+  setCustomBackendUrl,
+} from '../config/api';
 import { CloudSyncStatus } from '../hooks/useUserProfile';
 import {
   ProPlanId,
@@ -93,6 +103,92 @@ export function SettingsTab({
     .join('')
     .toUpperCase();
   const avatarUrl = authUser?.photoURL || user.photoUrl;
+
+  const [serverInput, setServerInput] = useState<string>(() => getCustomBackendUrl());
+  const [savedServerUrl, setSavedServerUrl] = useState<string>(() => getCustomBackendUrl());
+  const [serverStatus, setServerStatus] = useState<{
+    type: 'ok' | 'error';
+    message: string;
+  } | null>(null);
+  const [isCheckingServer, setIsCheckingServer] = useState(false);
+
+  const handleSaveServerUrl = () => {
+    const result = setCustomBackendUrl(serverInput);
+    if (!result.ok) {
+      setServerStatus({
+        type: 'error',
+        message: result.error || 'Некорректный адрес сервера',
+      });
+      return;
+    }
+    setSavedServerUrl(result.value);
+    setServerInput(result.value);
+    setServerStatus({
+      type: 'ok',
+      message: result.value
+        ? 'Адрес сервера сохранён. Можно тестировать видео через ПК.'
+        : 'Сервер отключён. Включён стандартный режим без ПК.',
+    });
+    triggerHaptic('light');
+  };
+
+  const handleCheckServer = async () => {
+    const candidate = normalizeAndValidateBackendUrl(serverInput || savedServerUrl);
+    if (!candidate) {
+      setServerStatus({
+        type: 'error',
+        message:
+          'Введите корректный HTTPS-адрес (например, https://....trycloudflare.com)',
+      });
+      return;
+    }
+
+    setIsCheckingServer(true);
+    setServerStatus(null);
+    triggerHaptic('light');
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 5000);
+      const res = await fetch(`${candidate}/health`, { signal: controller.signal });
+      window.clearTimeout(timer);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as { status?: string; cookies?: string };
+      if (data.status !== 'ok') {
+        throw new Error('Неожиданный ответ сервера');
+      }
+      setCustomBackendUrl(candidate);
+      setSavedServerUrl(candidate);
+      setServerInput(candidate);
+      setServerStatus({
+        type: 'ok',
+        message:
+          data.cookies === 'detected'
+            ? 'Сервер подключён и готов к работе (cookies.txt найден).'
+            : 'Сервер подключён и готов к работе.',
+      });
+    } catch {
+      setServerStatus({
+        type: 'error',
+        message:
+          'Сервер не отвечает. Убедитесь, что на ПК запущены main.py и cloudflared.',
+      });
+    } finally {
+      setIsCheckingServer(false);
+    }
+  };
+
+  const handleResetServer = () => {
+    setCustomBackendUrl('');
+    setSavedServerUrl('');
+    setServerInput('');
+    setServerStatus({
+      type: 'ok',
+      message: 'Адрес сброшен. Используется стандартный режим без ПК.',
+    });
+    triggerHaptic('light');
+  };
 
   return (
     <div className="space-y-5">
@@ -266,6 +362,98 @@ export function SettingsTab({
             );
           })}
         </div>
+      </section>
+
+      {/* PC / VPS yt-dlp Streaming Backend */}
+      <section className="rounded-2xl bg-[#151A24] border border-white/[0.06] p-4 space-y-3">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Server
+              className={`h-4.5 w-4.5 shrink-0 ${
+                savedServerUrl ? 'text-cyan-400' : 'text-slate-400'
+              }`}
+            />
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold text-slate-100">
+                Сервер видеопотоков (yt-dlp)
+              </h3>
+              <p className="text-xs text-slate-400">
+                {savedServerUrl
+                  ? 'Подключён внешний сервер для прямых MP4-потоков и PiP'
+                  : 'Для теста с ПК вставьте HTTPS-ссылку от cloudflared'}
+              </p>
+            </div>
+          </div>
+
+          <span
+            className={`shrink-0 rounded-lg px-2 py-0.5 text-[11px] font-semibold ${
+              savedServerUrl
+                ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-400/30'
+                : 'bg-white/[0.06] text-slate-400 border border-white/[0.08]'
+            }`}
+          >
+            {savedServerUrl ? 'Активен' : 'Выкл'}
+          </span>
+        </div>
+
+        <input
+          type="url"
+          value={serverInput}
+          onChange={(e) => {
+            setServerInput(e.target.value);
+            if (serverStatus) setServerStatus(null);
+          }}
+          placeholder="https://....trycloudflare.com"
+          aria-label="HTTPS-адрес тестового сервера yt-dlp"
+          className="w-full rounded-xl bg-[#0B0E14] border border-white/[0.08] focus:border-blue-500/60 px-3 py-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+        />
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleSaveServerUrl}
+            className="flex-1 min-h-[40px] rounded-xl bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors"
+          >
+            Сохранить
+          </button>
+          <button
+            type="button"
+            onClick={handleCheckServer}
+            disabled={isCheckingServer}
+            className="min-h-[40px] px-3.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-50 text-xs font-semibold text-slate-200 flex items-center gap-1.5 transition-colors"
+          >
+            {isCheckingServer && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            <span>Проверить</span>
+          </button>
+          {savedServerUrl && (
+            <button
+              type="button"
+              onClick={handleResetServer}
+              aria-label="Сбросить адрес сервера"
+              title="Сбросить"
+              className="min-h-[40px] px-3 rounded-xl bg-white/[0.05] hover:bg-rose-500/15 text-slate-300 hover:text-rose-300 flex items-center justify-center transition-colors"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+
+        {serverStatus && (
+          <div
+            className={`rounded-xl px-3 py-2 text-xs flex items-start gap-2 border ${
+              serverStatus.type === 'ok'
+                ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                : 'bg-rose-500/10 border-rose-500/25 text-rose-300'
+            }`}
+          >
+            {serverStatus.type === 'ok' ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+            )}
+            <span>{serverStatus.message}</span>
+          </div>
+        )}
       </section>
 
       {/* Monetization Banner */}

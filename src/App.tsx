@@ -19,6 +19,7 @@ import { CustomVideoPlayer } from './components/CustomVideoPlayer';
 import { CsvImportModal } from './components/CsvImportModal';
 import { ProCheckoutModal } from './components/ProCheckoutModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { setCustomBackendUrl } from './config/api';
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: typeof Home }> = [
   { id: 'home', label: 'Главная', icon: Home },
@@ -61,6 +62,11 @@ function ClearStreamApp() {
     initTelegramWebApp();
 
     const params = new URLSearchParams(window.location.search);
+    const backendParam = params.get('backend');
+    if (backendParam) {
+      setCustomBackendUrl(backendParam);
+    }
+
     const vParam = params.get('v');
     const tParam = Number(params.get('t') || 0);
     if (vParam) {

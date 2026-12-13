@@ -103,9 +103,9 @@ export async function searchYouTubeVideos(
   }
 
   // 1. Custom FastAPI + yt-dlp backend if configured
-  if (!API_CONFIG.USE_MOCK_DATA && API_CONFIG.BACKEND_URL.trim()) {
+  if (!API_CONFIG.USE_MOCK_DATA && API_CONFIG.ACTIVE_BACKEND_URL) {
     try {
-      const base = API_CONFIG.BACKEND_URL.replace(/\/$/, '');
+      const base = API_CONFIG.ACTIVE_BACKEND_URL.replace(/\/$/, '');
       const res = await fetch(`${base}/api/search?q=${encodeURIComponent(q)}`);
       if (res.ok) {
         const data = await res.json();
@@ -320,15 +320,22 @@ export async function fetchVideoStream(
   const extractedId = extractYouTubeVideoId(urlOrId) || existingMeta?.videoId || null;
 
   // 1. Custom FastAPI + yt-dlp backend
-  if (!API_CONFIG.USE_MOCK_DATA && API_CONFIG.BACKEND_URL.trim()) {
-    const base = API_CONFIG.BACKEND_URL.replace(/\/$/, '');
+  if (!API_CONFIG.USE_MOCK_DATA && API_CONFIG.ACTIVE_BACKEND_URL) {
+    const base = API_CONFIG.ACTIVE_BACKEND_URL.replace(/\/$/, '');
     const targetUrl = extractedId
       ? `https://www.youtube.com/watch?v=${extractedId}`
       : urlOrId;
 
-    const response = await fetch(
-      `${base}/api/stream?url=${encodeURIComponent(targetUrl)}`
-    );
+    let response: Response;
+    try {
+      response = await fetch(
+        `${base}/api/stream?url=${encodeURIComponent(targetUrl)}`
+      );
+    } catch {
+      throw new Error(
+        'Сервер потоков не отвечает. Проверьте, запущены ли main.py и cloudflared на ПК, или сбросьте адрес в Настройках.'
+      );
+    }
 
     if (!response.ok) {
       throw new Error(`Ошибка сервера потоков (${response.status})`);
@@ -499,10 +506,14 @@ export async function fetchRelatedVideos(
   const isDemo = DEMO_VIDEOS.some((d) => d.videoId === vid);
 
   // 1. Custom FastAPI + yt-dlp backend if configured
-  if (!API_CONFIG.USE_MOCK_DATA && API_CONFIG.BACKEND_URL.trim()) {
+  if (!API_CONFIG.USE_MOCK_DATA && API_CONFIG.ACTIVE_BACKEND_URL) {
     try {
-      const base = API_CONFIG.BACKEND_URL.replace(/\/$/, '');
-      const res = await fetch(`${base}/api/related?v=${encodeURIComponent(vid)}`);
+      const base = API_CONFIG.ACTIVE_BACKEND_URL.replace(/\/$/, '');
+      const res = await fetch(
+        `${base}/api/related?v=${encodeURIComponent(vid)}&title=${encodeURIComponent(
+          currentVideo.title
+        )}`
+      );
       if (res.ok) {
         const data = await res.json();
         const rawItems = Array.isArray(data.items) ? data.items : Array.isArray(data) ? data : [];
@@ -697,7 +708,8 @@ function buildFallbackSegments(): SponsorSegment[] {
 
 export async function fetchSponsorSegments(
   videoId: string,
-  maxDuration?: number
+  maxDuration?: number,
+  useDemoFallback = false
 ): Promise<{ segments: SponsorSegment[]; source: 'api' | 'fallback' }> {
   const categoriesJson = JSON.stringify(SUPPORTED_CATEGORIES);
   const endpoint = `${API_CONFIG.SPONSORBLOCK_API}?videoID=${encodeURIComponent(
@@ -715,7 +727,9 @@ export async function fetchSponsorSegments(
     window.clearTimeout(timeoutId);
 
     if (!response.ok) {
-      return { segments: buildFallbackSegments(), source: 'fallback' };
+      return useDemoFallback
+        ? { segments: buildFallbackSegments(), source: 'fallback' }
+        : { segments: [], source: 'api' };
     }
 
     const raw = (await response.json()) as Array<{
@@ -726,7 +740,9 @@ export async function fetchSponsorSegments(
     }>;
 
     if (!Array.isArray(raw) || raw.length === 0) {
-      return { segments: buildFallbackSegments(), source: 'fallback' };
+      return useDemoFallback
+        ? { segments: buildFallbackSegments(), source: 'fallback' }
+        : { segments: [], source: 'api' };
     }
 
     const parsed: SponsorSegment[] = raw
@@ -746,21 +762,26 @@ export async function fetchSponsorSegments(
         end: Number(item.segment![1].toFixed(2)),
         actionType: item.actionType || 'skip',
       }))
-      .filter((seg) => !maxDuration || seg.start < maxDuration - 1)
+      // Only clamp to maxDuration for demo MP4 clips (real YouTube videos may report 360s placeholder duration)
+      .filter((seg) => !useDemoFallback || !maxDuration || seg.start < maxDuration - 1)
       .map((seg) =>
-        maxDuration && seg.end > maxDuration
+        useDemoFallback && maxDuration && seg.end > maxDuration
           ? { ...seg, end: Math.max(seg.start + 1, maxDuration - 0.5) }
           : seg
       )
       .sort((a, b) => a.start - b.start);
 
     if (parsed.length === 0) {
-      return { segments: buildFallbackSegments(), source: 'fallback' };
+      return useDemoFallback
+        ? { segments: buildFallbackSegments(), source: 'fallback' }
+        : { segments: [], source: 'api' };
     }
 
     return { segments: parsed, source: 'api' };
   } catch {
-    return { segments: buildFallbackSegments(), source: 'fallback' };
+    return useDemoFallback
+      ? { segments: buildFallbackSegments(), source: 'fallback' }
+      : { segments: [], source: 'api' };
   }
 }
 

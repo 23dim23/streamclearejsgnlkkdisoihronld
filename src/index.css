@@ -37,3 +37,10 @@
 .pt-safe {
   padding-top: max(0.5rem, env(safe-area-inset-top));
 }
+
+.yt-player-host iframe {
+  width: 100% !important;
+  height: 100% !important;
+  display: block;
+  border: 0;
+}
