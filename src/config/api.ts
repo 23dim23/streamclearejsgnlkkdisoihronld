@@ -76,6 +76,15 @@ export function setCustomBackendUrl(rawUrl: string): {
   return { ok: true, value: normalized };
 }
 
+export function getBackendRequestHeaders(
+  baseUrl: string
+): Record<string, string> {
+  if (baseUrl.toLowerCase().includes('pinggy')) {
+    return { 'X-Pinggy-No-Screen': '1' };
+  }
+  return {};
+}
+
 export const API_CONFIG = {
   /**
    * Статический URL реального бэкенда на FastAPI + yt-dlp (если задан при сборке).

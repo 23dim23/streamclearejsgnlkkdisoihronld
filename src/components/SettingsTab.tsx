@@ -17,6 +17,7 @@ import {
   Timer,
 } from 'lucide-react';
 import {
+  getBackendRequestHeaders,
   getCustomBackendUrl,
   normalizeAndValidateBackendUrl,
   setCustomBackendUrl,
@@ -149,7 +150,10 @@ export function SettingsTab({
     try {
       const controller = new AbortController();
       const timer = window.setTimeout(() => controller.abort(), 5000);
-      const res = await fetch(`${candidate}/health`, { signal: controller.signal });
+      const res = await fetch(`${candidate}/health`, {
+        signal: controller.signal,
+        headers: getBackendRequestHeaders(candidate),
+      });
       window.clearTimeout(timer);
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);

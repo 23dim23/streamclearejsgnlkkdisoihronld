@@ -1,4 +1,4 @@
-import { API_CONFIG } from '../config/api';
+import { API_CONFIG, getBackendRequestHeaders } from '../config/api';
 import { DEMO_VIDEOS } from '../data/mockVideos';
 import { SponsorCategory, SponsorSegment, VideoItem } from '../types/app';
 
@@ -106,7 +106,9 @@ export async function searchYouTubeVideos(
   if (!API_CONFIG.USE_MOCK_DATA && API_CONFIG.ACTIVE_BACKEND_URL) {
     try {
       const base = API_CONFIG.ACTIVE_BACKEND_URL.replace(/\/$/, '');
-      const res = await fetch(`${base}/api/search?q=${encodeURIComponent(q)}`);
+      const res = await fetch(`${base}/api/search?q=${encodeURIComponent(q)}`, {
+        headers: getBackendRequestHeaders(base),
+      });
       if (res.ok) {
         const data = await res.json();
         const rawItems = Array.isArray(data.items) ? data.items : Array.isArray(data) ? data : [];
@@ -329,7 +331,8 @@ export async function fetchVideoStream(
     let response: Response;
     try {
       response = await fetch(
-        `${base}/api/stream?url=${encodeURIComponent(targetUrl)}`
+        `${base}/api/stream?url=${encodeURIComponent(targetUrl)}`,
+        { headers: getBackendRequestHeaders(base) }
       );
     } catch {
       throw new Error(
@@ -512,7 +515,8 @@ export async function fetchRelatedVideos(
       const res = await fetch(
         `${base}/api/related?v=${encodeURIComponent(vid)}&title=${encodeURIComponent(
           currentVideo.title
-        )}`
+        )}`,
+        { headers: getBackendRequestHeaders(base) }
       );
       if (res.ok) {
         const data = await res.json();

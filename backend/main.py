@@ -55,7 +55,7 @@ app.add_middleware(
     allow_origin_regex=origin_regex,
     allow_credentials=False,
     allow_methods=["GET", "OPTIONS"],
-    allow_headers=["Range", "Content-Type"],
+    allow_headers=["Range", "Content-Type", "X-Pinggy-No-Screen"],
     expose_headers=["Content-Length", "Content-Range", "Accept-Ranges", "Content-Type"],
 )
 
