@@ -313,9 +313,11 @@ export function CustomVideoPlayer({
     (reason: string) => {
       if (!video) return;
 
+      const failedUrl = activeStreamUrl;
+
       // If this is a real searched/linked YouTube video (not an open demo MP4),
       // switch to the YouTube IFrame engine for the EXACT same videoId instead of playing an unrelated clip.
-      if (!isKnownOpenStream(activeStreamUrl || undefined)) {
+      if (!isKnownOpenStream(failedUrl || undefined)) {
         setPlayerEngine('youtube');
         setActiveStreamUrl(null);
         setHasStartedYt(false);
@@ -324,8 +326,48 @@ export function CustomVideoPlayer({
         setStreamNotice(
           !API_CONFIG.USE_MOCK_DATA
             ? 'Не удалось получить прямой MP4-поток от сервера — включён резервный YouTube-плеер (в нём на телефоне недоступны PiP и фон).'
-            : 'Запущен встроенный плеер для выбранного ролика со SponsorBlock.'
+            : 'Прямой поток YouTube недоступен без сервера — включён YouTube-плеер со SponsorBlock.'
         );
+
+        // Probe failed stream URL briefly to surface exact cause (e.g., 502 yt-dlp error, HTML interstitial, or codec)
+        if (failedUrl && !API_CONFIG.USE_MOCK_DATA) {
+          if (failedUrl.includes('pinggy') && failedUrl.startsWith('https://')) {
+            setStreamNotice(
+              'Бесплатный туннель Pinggy блокирует прямой тег <video> в окне предпросмотра (нужен туннель без заглушки, например cloudflared с DNS 1.1.1.1, либо тест на домене Cloudflare).'
+            );
+            return;
+          }
+
+          fetch(failedUrl, { headers: { Range: 'bytes=0-1' } })
+            .then(async (res) => {
+              const ct = res.headers.get('content-type') || '';
+              if (!res.ok) {
+                let detail = `HTTP ${res.status}`;
+                try {
+                  const json = (await res.json()) as { detail?: string };
+                  if (json.detail) detail = json.detail;
+                } catch {
+                  // ignore non-json
+                }
+                setStreamNotice(
+                  `Сервер потоков вернул ошибку (${detail}) — включён резервный YouTube-плеер.`
+                );
+              } else if (ct.includes('text/html')) {
+                setStreamNotice(
+                  'Туннель вернул HTML-страницу вместо MP4 — проверьте обход заглушки туннеля или откройте сайт на Cloudflare.'
+                );
+              } else {
+                setStreamNotice(
+                  `Поток ответил (${res.status}, ${ct || 'unknown'}), но браузер не смог его воспроизвести — включён YouTube-плеер.`
+                );
+              }
+            })
+            .catch(() => {
+              setStreamNotice(
+                'Сервер потоков не отвечает (проверьте ПК и туннель в Настройках) — включён резервный YouTube-плеер.'
+              );
+            });
+        }
         return;
       }
 
@@ -391,7 +433,46 @@ export function CustomVideoPlayer({
       video.isFallbackStream
     );
 
-    if (directUrl) {
+    const activeBackendBase = API_CONFIG.ACTIVE_BACKEND_URL.replace(/\/$/, '');
+    const isFromActiveBackend =
+      Boolean(activeBackendBase) &&
+      Boolean(directUrl) &&
+      (directUrl!.startsWith(activeBackendBase) ||
+        directUrl!.startsWith('/__tunnel_proxy__') ||
+        directUrl!.startsWith('/api/tunnel-proxy'));
+
+    let resolvedDirectUrl = directUrl;
+
+    if (activeBackendBase && !isFromActiveBackend) {
+      // Video came from History, Watch Later, Subscriptions, or an older tunnel URL — refresh from active yt-dlp backend
+      setIsBuffering(true);
+      setActiveStreamUrl(null);
+      fetchVideoStream(video.videoId, video)
+        .then((resolved) => {
+          if (cancelled) return;
+          if (resolved.streamUrl) {
+            resolvedDirectUrl = resolved.streamUrl;
+            setPlayerEngine('html5');
+            setActiveStreamUrl(resolved.streamUrl);
+            setIsBuffering(true);
+            setStreamNotice(null);
+          } else {
+            setPlayerEngine('youtube');
+            setActiveStreamUrl(null);
+          }
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setPlayerEngine('youtube');
+          setActiveStreamUrl(null);
+          setIsBuffering(false);
+          setStreamNotice(
+            err instanceof Error
+              ? `${err.message} — включён резервный YouTube-плеер.`
+              : 'Сервер yt-dlp не ответил — включён резервный YouTube-плеер.'
+          );
+        });
+    } else if (directUrl) {
       setPlayerEngine('html5');
       setActiveStreamUrl(directUrl);
       setIsBuffering(true);
@@ -399,7 +480,11 @@ export function CustomVideoPlayer({
       setPlayerEngine('youtube');
       setActiveStreamUrl(null);
       setIsBuffering(true);
-      setStreamNotice(null);
+      setStreamNotice(
+        !activeBackendBase
+          ? 'Сервер yt-dlp не подключён в Настройках — ролик открыт через YouTube-плеер (предустановленные видео идут с открытого MP4 CDN).'
+          : null
+      );
     }
 
     const isDemoVideo = DEMO_VIDEOS.some((d) => d.videoId === video.videoId);
@@ -418,8 +503,8 @@ export function CustomVideoPlayer({
 
     // Watchdog: if HTML5 direct proxy stream stalls > 12s, switch to YouTube engine for the exact videoId
     const watchdog = window.setTimeout(() => {
-      if (!cancelled && !hasStreamLoadedRef.current && directUrl) {
-        if (!isKnownOpenStream(directUrl)) {
+      if (!cancelled && !hasStreamLoadedRef.current && resolvedDirectUrl) {
+        if (!isKnownOpenStream(resolvedDirectUrl)) {
           setPlayerEngine('youtube');
           setActiveStreamUrl(null);
           setStreamNotice(

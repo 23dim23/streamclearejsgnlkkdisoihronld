@@ -150,6 +150,7 @@ def _base_ydl_opts() -> dict[str, Any]:
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 20,
+        "js_runtimes": {"deno": {}, "node": {}},
     }
     if COOKIES_FILE.is_file():
         opts["cookiefile"] = str(COOKIES_FILE)
@@ -158,27 +159,56 @@ def _base_ydl_opts() -> dict[str, Any]:
 
 def _extract_stream_sync(video_id: str) -> dict[str, Any]:
     watch_url = f"https://www.youtube.com/watch?v={video_id}"
-    opts = {
-        **_base_ydl_opts(),
-        # Progressive MP4 (video + audio in a single stream) works reliably in HTML5 <video>,
-        # mobile browsers, Picture-in-Picture, and background playback on iOS/Android.
-        "format": (
-            "best[ext=mp4][acodec!=none][vcodec!=none][height<=1080]/"
-            "best[ext=mp4][acodec!=none][vcodec!=none]/"
-            "18/"
-            "best[acodec!=none][vcodec!=none]"
-        ),
-    }
+    format_expr = (
+        "best[ext=mp4][vcodec^=avc][acodec!=none][height<=1080]/"
+        "best[ext=mp4][acodec!=none][vcodec!=none][height<=1080]/"
+        "18/"
+        "best[ext=mp4][acodec!=none][vcodec!=none]/"
+        "best[acodec!=none][vcodec!=none]"
+    )
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(watch_url, download=False)
+    attempts: list[dict[str, Any]] = [
+        {**_base_ydl_opts(), "format": format_expr},
+        {
+            **_base_ydl_opts(),
+            "format": format_expr,
+            "extractor_args": {"youtube": {"player_client": ["android_vr", "tv", "ios", "web"]}},
+        },
+        {
+            **_base_ydl_opts(),
+            "ignore_no_formats_error": True,
+            "extractor_args": {"youtube": {"player_client": ["android_vr", "tv", "ios", "mweb", "web"]}},
+        },
+    ]
+
+    info: dict[str, Any] | None = None
+    last_error: Exception | None = None
+    for opts in attempts:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                candidate = ydl.extract_info(watch_url, download=False)
+            if candidate:
+                has_direct = bool(candidate.get("url")) and is_allowed_googlevideo_url(
+                    str(candidate.get("url"))
+                )
+                has_prog = any(
+                    f.get("url")
+                    and f.get("vcodec") not in (None, "none")
+                    and f.get("acodec") not in (None, "none")
+                    and is_allowed_googlevideo_url(str(f.get("url")))
+                    for f in (candidate.get("formats") or [])
+                )
+                if has_direct or has_prog:
+                    info = candidate
+                    break
+        except Exception as exc:
+            last_error = exc
 
     if not info:
-        raise RuntimeError("yt-dlp returned empty metadata")
+        raise RuntimeError(str(last_error or "yt-dlp не смог получить прямой MP4 (установите Deno/Node.js и обновите yt-dlp[default])"))
 
     upstream_url = str(info.get("url") or "")
     if not upstream_url or not is_allowed_googlevideo_url(upstream_url):
-        # Inspect requested_formats / formats fallback for a progressive stream
         formats = info.get("formats") or []
         progressive = [
             f
@@ -381,6 +411,7 @@ async def _scrape_related_youtube(video_id: str) -> list[dict[str, Any]]:
     return results
 
 
+@app.get("/")
 @app.get("/health")
 async def health_check() -> dict[str, str]:
     return {

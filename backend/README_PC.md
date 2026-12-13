@@ -8,7 +8,12 @@
 
 1. **Python 3.10+** — скачайте с [python.org](https://www.python.org/downloads/)  
    *(На Windows при установке обязательно поставьте галочку **Add Python to PATH**).*
-2. **cloudflared** (бесплатный туннель от Cloudflare без покупки домена):
+2. **Deno** (или **Node.js 22+**) — нужен для `yt-dlp`, чтобы YouTube отдавал прямые MP4-потоки:
+   - **Windows (PowerShell):**
+     ```powershell
+     winget install --id DenoLand.Deno
+     ```
+3. **cloudflared** (бесплатный туннель от Cloudflare без покупки домена):
    - **Windows (PowerShell):**
      ```powershell
      winget install --id Cloudflare.cloudflared
@@ -26,10 +31,10 @@
 
 ```bash
 cd путь_к_проекту/backend
-python -m pip install -r requirements.txt
+python -m pip install -U -r requirements.txt
 ```
 
-*(Если на macOS/Linux команда `python` не найдена, используйте `python3`.)*
+*(Если на macOS/Linux команда `python` не найдена, используйте `python3`; на Windows часто работает `py`.)*
 
 ---
 
@@ -52,12 +57,12 @@ https://random-words-here.trycloudflare.com
 *(Пока оба окна открыты — ваш сервер доступен с телефона и из Telegram Mini App.)*
 
 > **Если `cloudflared` закрывает соединение (`wsarecv: An existing connection was forcibly closed`):**  
-> Провайдер или DNS блокирует `api.trycloudflare.com`. Можно использовать **встроенный в Windows/macOS SSH** без установки дополнительных программ:
+> Провайдер или DNS блокирует `api.trycloudflare.com`. Используйте **Pinggy** через встроенный в Windows/macOS `ssh` (обязательно с `127.0.0.1` и `x:passpreflight`, чтобы не сбрасывались CORS-запросы):
 > ```powershell
-> ssh -R 80:localhost:8000 nokey@localhost.run
+> ssh -p 443 -R0:127.0.0.1:8000 a.pinggy.io x:passpreflight
 > ```
-> *(При первом запуске введите `yes` и нажмите Enter — в консоли появится рабочий HTTPS-адрес вида `https://....lhr.life`.)*  
-> Запасной вариант: `ssh -p 443 -R0:localhost:8000 a.pinggy.io`
+> *(Когда попросит пароль — просто нажмите Enter, затем скопируйте выданную ссылку `https://....run.pinggy-free.link`.)*  
+> Запасной вариант (`localhost.run`): `ssh -R 80:127.0.0.1:8000 nokey@localhost.run`
 
 ---
 

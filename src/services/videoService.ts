@@ -13,10 +13,14 @@ const SUPPORTED_CATEGORIES: SponsorCategory[] = [
 const PIPED_PUBLIC_APIS = [
   'https://api.piped.private.coffee',
   'https://pipedapi.kavin.rocks',
+  'https://pipedapi.adminforge.de',
+  'https://api.piped.yt',
 ];
 
 const INVIDIOUS_PUBLIC_APIS = [
   'https://inv.nadeko.net',
+  'https://invidious.nerdvpn.de',
+  'https://yewtu.be',
 ];
 
 export const FALLBACK_OPEN_STREAMS = [
@@ -357,8 +361,21 @@ export async function fetchVideoStream(
       if (!swActive && 'serviceWorker' in navigator) {
         try {
           await Promise.race([
-            navigator.serviceWorker.ready,
-            new Promise((resolve) => window.setTimeout(resolve, 500)),
+            new Promise<void>((resolve) => {
+              if (navigator.serviceWorker.controller) {
+                resolve();
+                return;
+              }
+              const onChange = () => {
+                navigator.serviceWorker.removeEventListener('controllerchange', onChange);
+                resolve();
+              };
+              navigator.serviceWorker.addEventListener('controllerchange', onChange);
+              navigator.serviceWorker.ready.then(() => {
+                if (navigator.serviceWorker.controller) resolve();
+              }).catch(() => {});
+            }),
+            new Promise<void>((resolve) => window.setTimeout(resolve, 1200)),
           ]);
           swActive = Boolean(navigator.serviceWorker.controller);
         } catch {
@@ -444,36 +461,37 @@ export async function fetchVideoStream(
     // ignore and try Piped/fallback
   }
 
-  // 3. Try public Piped stream API directly from browser
-  for (const instance of PIPED_PUBLIC_APIS) {
-    try {
+  // 3. Race public Piped and Invidious stream APIs directly from browser
+  try {
+    const fetchPipedStream = async (instance: string): Promise<VideoItem> => {
       const controller = new AbortController();
       const timer = window.setTimeout(() => controller.abort(), 3500);
-      const res = await fetch(`${instance}/streams/${encodeURIComponent(extractedId)}`, {
-        signal: controller.signal,
-      });
-      window.clearTimeout(timer);
-      if (!res.ok) continue;
+      try {
+        const res = await fetch(`${instance}/streams/${encodeURIComponent(extractedId)}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error('Piped HTTP error');
+        const data = (await res.json()) as {
+          title?: string;
+          uploader?: string;
+          duration?: number;
+          thumbnailUrl?: string;
+          videoStreams?: Array<{
+            url?: string;
+            mimeType?: string;
+            videoOnly?: boolean;
+            quality?: string;
+          }>;
+        };
+        const mp4Streams = (data.videoStreams || []).filter(
+          (s) => !s.videoOnly && s.url && s.mimeType?.includes('mp4')
+        );
+        const muxed =
+          mp4Streams.find((s) => /720p|1080p/.test(s.quality || '')) ||
+          mp4Streams.find((s) => /\d+p/.test(s.quality || '')) ||
+          mp4Streams[0];
+        if (!muxed?.url) throw new Error('No Piped MP4');
 
-      const data = (await res.json()) as {
-        title?: string;
-        uploader?: string;
-        duration?: number;
-        thumbnailUrl?: string;
-        videoStreams?: Array<{
-          url?: string;
-          mimeType?: string;
-          videoOnly?: boolean;
-          quality?: string;
-        }>;
-      };
-
-      const mp4Streams = (data.videoStreams || []).filter(
-        (s) => !s.videoOnly && s.url && s.mimeType?.includes('mp4')
-      );
-      const muxed =
-        mp4Streams.find((s) => /\d+p/.test(s.quality || '')) || mp4Streams[0];
-      if (muxed?.url) {
         return {
           videoId: extractedId,
           title: existingMeta?.title || data.title || `Видео YouTube (${extractedId})`,
@@ -490,10 +508,61 @@ export async function fetchVideoStream(
           category: existingMeta?.category || 'Технологии',
           description: `Прямой поток YouTube (${extractedId}) без рекламы со SponsorBlock.`,
         };
+      } finally {
+        window.clearTimeout(timer);
       }
-    } catch {
-      // try next instance
-    }
+    };
+
+    const fetchInvidiousStream = async (instance: string): Promise<VideoItem> => {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 3500);
+      try {
+        const res = await fetch(`${instance}/api/v1/videos/${encodeURIComponent(extractedId)}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error('Invidious HTTP error');
+        const data = (await res.json()) as {
+          title?: string;
+          author?: string;
+          authorId?: string;
+          lengthSeconds?: number;
+          videoThumbnails?: Array<{ url?: string }>;
+          formatStreams?: Array<{ url?: string; type?: string; qualityLabel?: string }>;
+        };
+        const mp4Formats = (data.formatStreams || []).filter(
+          (f) => f.url && f.type?.includes('video/mp4')
+        );
+        const preferred =
+          mp4Formats.find((f) => /720p|1080p/.test(f.qualityLabel || '')) || mp4Formats[0];
+        if (!preferred?.url) throw new Error('No Invidious MP4');
+
+        return {
+          videoId: extractedId,
+          title: existingMeta?.title || data.title || `Видео YouTube (${extractedId})`,
+          channelId: existingMeta?.channelId || data.authorId || `UC_${extractedId}`,
+          channelName: existingMeta?.channelName || data.author || 'YouTube Канал',
+          channelAvatar: (existingMeta?.channelName || data.author || 'YT').slice(0, 2).toUpperCase(),
+          channelAccent: existingMeta?.channelAccent || '#06B6D4',
+          views: existingMeta?.views || 'YouTube',
+          publishedAt: existingMeta?.publishedAt || 'YouTube',
+          duration: Number(data.lengthSeconds) || existingMeta?.duration || 360,
+          thumbnail: existingMeta?.thumbnail || data.videoThumbnails?.[0]?.url || `https://i.ytimg.com/vi/${extractedId}/hqdefault.jpg`,
+          streamUrl: preferred.url,
+          isFallbackStream: false,
+          category: existingMeta?.category || 'Технологии',
+          description: `Прямой поток YouTube (${extractedId}) без рекламы со SponsorBlock.`,
+        };
+      } finally {
+        window.clearTimeout(timer);
+      }
+    };
+
+    return await Promise.any([
+      ...PIPED_PUBLIC_APIS.map((inst) => fetchPipedStream(inst)),
+      ...INVIDIOUS_PUBLIC_APIS.map((inst) => fetchInvidiousStream(inst)),
+    ]);
+  } catch {
+    // Public instances unavailable or CORS-blocked — fall back to metadata + YouTube player
   }
 
   // 4. Fetch YouTube oEmbed metadata (when opened via raw URL) and play exact YouTube videoId with SponsorBlock
