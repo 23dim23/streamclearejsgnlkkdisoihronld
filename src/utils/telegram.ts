@@ -17,8 +17,11 @@ interface TelegramWebAppInstance {
       photo_url?: string;
     };
   };
+  version?: string;
+  platform?: string;
   colorScheme?: 'light' | 'dark';
   isFullscreen?: boolean;
+  isVersionAtLeast?: (version: string) => boolean;
   themeParams?: {
     bg_color?: string;
     secondary_bg_color?: string;
@@ -49,14 +52,29 @@ declare global {
   }
 }
 
+function supportsTelegramApi(
+  tg: TelegramWebAppInstance | undefined,
+  minVersion: string
+): boolean {
+  if (!tg) return false;
+  if (typeof tg.isVersionAtLeast === 'function') {
+    return tg.isVersionAtLeast(minVersion);
+  }
+  const current = parseFloat(tg.version || '6.0');
+  const required = parseFloat(minVersion);
+  return Number.isFinite(current) && Number.isFinite(required) && current >= required;
+}
+
 export function initTelegramWebApp(): { colorScheme: 'light' | 'dark' } {
   const tg = window.Telegram?.WebApp;
   if (tg) {
     try {
       tg.ready?.();
       tg.expand?.();
-      tg.setHeaderColor?.('#0B0E14');
-      tg.setBackgroundColor?.('#0B0E14');
+      if (supportsTelegramApi(tg, '6.1')) {
+        tg.setHeaderColor?.('#0B0E14');
+        tg.setBackgroundColor?.('#0B0E14');
+      }
       return { colorScheme: tg.colorScheme ?? 'dark' };
     } catch {
       return { colorScheme: 'dark' };
@@ -71,11 +89,18 @@ export function requestTelegramFullscreen(enter: boolean): boolean {
   try {
     if (enter) {
       tg.expand?.();
-      if (typeof tg.requestFullscreen === 'function') {
+      if (
+        supportsTelegramApi(tg, '8.0') &&
+        typeof tg.requestFullscreen === 'function'
+      ) {
         tg.requestFullscreen();
         return true;
       }
-    } else if (typeof tg.exitFullscreen === 'function') {
+    } else if (
+      supportsTelegramApi(tg, '8.0') &&
+      tg.isFullscreen &&
+      typeof tg.exitFullscreen === 'function'
+    ) {
       tg.exitFullscreen();
       return true;
     }
@@ -123,8 +148,9 @@ export function getTelegramUser(): TelegramUser {
 export function triggerHaptic(
   style: 'light' | 'medium' | 'heavy' | 'soft' = 'light'
 ): void {
-  const haptic = window.Telegram?.WebApp?.HapticFeedback;
-  if (haptic) {
+  const tg = window.Telegram?.WebApp;
+  const haptic = tg?.HapticFeedback;
+  if (haptic && supportsTelegramApi(tg, '6.1')) {
     try {
       haptic.impactOccurred(style);
       return;

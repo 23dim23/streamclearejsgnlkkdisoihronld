@@ -345,10 +345,45 @@ export async function fetchVideoStream(
     }
 
     const data = await response.json();
+    const resolvedId = data.videoId || extractedId || 'custom';
+    let resolvedStreamUrl: string = data.streamUrl;
+
+    if (
+      resolvedStreamUrl &&
+      base.toLowerCase().includes('pinggy') &&
+      typeof window !== 'undefined'
+    ) {
+      let swActive = Boolean(navigator.serviceWorker?.controller);
+      if (!swActive && 'serviceWorker' in navigator) {
+        try {
+          await Promise.race([
+            navigator.serviceWorker.ready,
+            new Promise((resolve) => window.setTimeout(resolve, 500)),
+          ]);
+          swActive = Boolean(navigator.serviceWorker.controller);
+        } catch {
+          swActive = false;
+        }
+      }
+
+      if (swActive) {
+        resolvedStreamUrl = `/__tunnel_proxy__?base=${encodeURIComponent(
+          base
+        )}&v=${encodeURIComponent(resolvedId)}`;
+      } else if (
+        window.location.hostname.endsWith('.workers.dev') ||
+        window.location.hostname.endsWith('.pages.dev')
+      ) {
+        resolvedStreamUrl = `/api/tunnel-proxy?base=${encodeURIComponent(
+          base
+        )}&v=${encodeURIComponent(resolvedId)}`;
+      }
+    }
+
     return {
-      videoId: data.videoId || extractedId || 'custom',
+      videoId: resolvedId,
       title: data.title || existingMeta?.title || 'Видео из YouTube',
-      channelId: data.channelId || existingMeta?.channelId || `UC_${data.videoId || 'custom'}`,
+      channelId: data.channelId || existingMeta?.channelId || `UC_${resolvedId}`,
       channelName: data.channelName || existingMeta?.channelName || 'YouTube Канал',
       channelAvatar: (data.channelName || existingMeta?.channelName || 'YT').slice(0, 2).toUpperCase(),
       channelAccent: '#3B82F6',
@@ -356,7 +391,7 @@ export async function fetchVideoStream(
       publishedAt: data.publishedAt || existingMeta?.publishedAt || 'Сегодня',
       duration: Number(data.duration) || existingMeta?.duration || 600,
       thumbnail: data.thumbnail || existingMeta?.thumbnail || '/src/assets/images/thumb_tech_chips_1797095910864.jpg',
-      streamUrl: data.streamUrl,
+      streamUrl: resolvedStreamUrl,
       category: existingMeta?.category || 'Технологии',
       description: 'Воспроизведение через подключенный FastAPI + yt-dlp бэкенд без рекламы.',
     };

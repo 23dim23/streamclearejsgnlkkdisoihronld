@@ -37,7 +37,7 @@ import {
   formatDuration,
   pickFallbackStream,
 } from '../services/videoService';
-import { getCustomBackendUrl } from '../config/api';
+import { API_CONFIG, getCustomBackendUrl } from '../config/api';
 import {
   openInExternalBrowser,
   requestTelegramFullscreen,
@@ -279,6 +279,7 @@ export function CustomVideoPlayer({
   const lastSkippedRef = useRef<{ uuid: string; at: number } | null>(null);
   const initialSeekDoneRef = useRef<boolean>(false);
   const fallbackIndexRef = useRef<number>(0);
+  const userPausedRef = useRef<boolean>(false);
 
   const isKnownOpenStream = useCallback((url: string | undefined) => {
     if (!url) return false;
@@ -321,7 +322,9 @@ export function CustomVideoPlayer({
         setIsBuffering(true);
         setShowControls(true);
         setStreamNotice(
-          'Запущен встроенный плеер для выбранного ролика со SponsorBlock.'
+          !API_CONFIG.USE_MOCK_DATA
+            ? 'Не удалось получить прямой MP4-поток от сервера — включён резервный YouTube-плеер (в нём на телефоне недоступны PiP и фон).'
+            : 'Запущен встроенный плеер для выбранного ролика со SponsorBlock.'
         );
         return;
       }
@@ -356,6 +359,7 @@ export function CustomVideoPlayer({
     initialSeekDoneRef.current = false;
     hasStreamLoadedRef.current = false;
     fallbackIndexRef.current = 0;
+    userPausedRef.current = false;
     setSkipToast(null);
     setOpenMenu(null);
     setPipError(null);
@@ -412,20 +416,22 @@ export function CustomVideoPlayer({
       setLoadingRelated(false);
     });
 
-    // Watchdog: if HTML5 direct proxy stream stalls > 8s, switch to YouTube engine for the exact videoId
+    // Watchdog: if HTML5 direct proxy stream stalls > 12s, switch to YouTube engine for the exact videoId
     const watchdog = window.setTimeout(() => {
       if (!cancelled && !hasStreamLoadedRef.current && directUrl) {
         if (!isKnownOpenStream(directUrl)) {
           setPlayerEngine('youtube');
           setActiveStreamUrl(null);
           setStreamNotice(
-            'Прямой поток YouTube не ответил вовремя — запущен плеер для выбранного ролика со SponsorBlock.'
+            !API_CONFIG.USE_MOCK_DATA
+              ? 'Сервер потоков не отдал видео за 12 сек — включён резервный YouTube-плеер (в нём на телефоне недоступны PiP и фон).'
+              : 'Прямой поток YouTube не ответил вовремя — запущен плеер для выбранного ролика со SponsorBlock.'
           );
         }
         setIsBuffering(false);
         setShowControls(true);
       }
-    }, 8000);
+    }, 12000);
 
     return () => {
       cancelled = true;
@@ -452,6 +458,33 @@ export function CustomVideoPlayer({
       document.removeEventListener('webkitfullscreenchange', handleFsChange);
     };
   }, []);
+
+  // Keep HTML5 audio/video alive when tab is backgrounded unless user manually paused
+  useEffect(() => {
+    if (!video || playerEngine !== 'html5') return;
+    const handleVisibilityChange = () => {
+      const el = videoRef.current;
+      if (!el || userPausedRef.current || el.ended || isMuted) return;
+      if (document.visibilityState === 'hidden' && !document.pictureInPictureElement) {
+        window.setTimeout(() => {
+          const currentEl = videoRef.current;
+          if (
+            currentEl &&
+            document.visibilityState === 'hidden' &&
+            !userPausedRef.current &&
+            currentEl.paused &&
+            !currentEl.ended
+          ) {
+            currentEl.play().catch(() => {});
+          }
+        }, 160);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [video, playerEngine, isMuted]);
 
   // Auto-hide controls while playing
   const scheduleControlsHide = useCallback(() => {
@@ -798,10 +831,12 @@ export function CustomVideoPlayer({
     const el = videoRef.current;
     if (!el) return;
     if (el.paused) {
+      userPausedRef.current = false;
       el.play().catch(() => {
         // Autoplay may be blocked until user interaction
       });
     } else {
+      userPausedRef.current = true;
       el.pause();
     }
     setShowControls(true);
@@ -962,7 +997,7 @@ export function CustomVideoPlayer({
       return;
     }
 
-    // 3. Direct HTML5 MP4 Engine: ensure video is playing first, then enter native PiP
+    // 3. Direct HTML5 MP4 Engine: keep synchronous user gesture intact for mobile browsers
     const el = videoRef.current as (HTMLVideoElement & {
       webkitSupportsPresentationMode?: (mode: string) => boolean;
       webkitSetPresentationMode?: (mode: string) => void;
@@ -970,15 +1005,19 @@ export function CustomVideoPlayer({
     }) | null;
     if (!el) return;
 
+    if (el.paused) {
+      userPausedRef.current = false;
+      void el.play().catch(() => {});
+    }
+
     try {
-      if (el.paused) {
-        await el.play();
-      }
       if (document.pictureInPictureElement) {
         await document.exitPictureInPicture();
-      } else if ('requestPictureInPicture' in el && typeof el.requestPictureInPicture === 'function') {
-        await el.requestPictureInPicture();
-      } else if (
+        triggerHaptic('light');
+        return;
+      }
+
+      if (
         typeof el.webkitSupportsPresentationMode === 'function' &&
         el.webkitSupportsPresentationMode('picture-in-picture') &&
         typeof el.webkitSetPresentationMode === 'function'
@@ -986,15 +1025,27 @@ export function CustomVideoPlayer({
         el.webkitSetPresentationMode(
           el.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture'
         );
-      } else {
-        setIsPseudoFullscreen(false);
-        setPipHelperVisible(true);
+        triggerHaptic('light');
+        return;
       }
-      triggerHaptic('light');
+
+      if (
+        document.pictureInPictureEnabled &&
+        'requestPictureInPicture' in el &&
+        typeof el.requestPictureInPicture === 'function'
+      ) {
+        await el.requestPictureInPicture();
+        triggerHaptic('light');
+        return;
+      }
     } catch {
-      setIsPseudoFullscreen(false);
-      setPipHelperVisible(true);
+      // Fall through to mobile helper
     }
+
+    setIsPseudoFullscreen(false);
+    requestTelegramFullscreen(false);
+    setPipHelperVisible(true);
+    triggerHaptic('light');
   };
 
   const handleFullscreen = async () => {
@@ -1105,6 +1156,7 @@ export function CustomVideoPlayer({
       initialSeekDoneRef.current = true;
     }
     setIsBuffering(false);
+    userPausedRef.current = false;
     el.play().catch(() => {
       setIsPlaying(false);
       setIsBuffering(false);
@@ -1113,6 +1165,7 @@ export function CustomVideoPlayer({
   };
 
   const handleClose = () => {
+    userPausedRef.current = true;
     if (video) {
       if (playerEngine === 'youtube') {
         const yt = ytPlayerRef.current;
@@ -1138,7 +1191,7 @@ export function CustomVideoPlayer({
     onClose();
   };
 
-  // Register OS Media Session metadata & lock-screen / notification controls
+  // Register OS Media Session metadata & action handlers (only when video or engine changes)
   useEffect(() => {
     if (!video || typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
       return;
@@ -1154,8 +1207,8 @@ export function CustomVideoPlayer({
             : [],
         });
       }
-      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
       navigator.mediaSession.setActionHandler('play', () => {
+        userPausedRef.current = false;
         if (playerEngine === 'youtube') {
           ytPlayerRef.current?.playVideo();
         } else {
@@ -1163,6 +1216,7 @@ export function CustomVideoPlayer({
         }
       });
       navigator.mediaSession.setActionHandler('pause', () => {
+        userPausedRef.current = true;
         if (playerEngine === 'youtube') {
           ytPlayerRef.current?.pauseVideo();
         } else {
@@ -1183,7 +1237,19 @@ export function CustomVideoPlayer({
     } catch {
       // Ignore unsupported MediaSession handlers
     }
-  }, [video, isPlaying, playerEngine, seekBy, seekUnified]);
+  }, [video?.videoId, video?.title, video?.channelName, video?.thumbnail, playerEngine, seekBy, seekUnified]);
+
+  // Keep MediaSession playbackState in sync without recreating metadata
+  useEffect(() => {
+    if (!video || typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
+      return;
+    }
+    try {
+      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+    } catch {
+      // ignore
+    }
+  }, [video, isPlaying]);
 
   const handlePlayRelated = useCallback(
     async (item: VideoItem) => {
@@ -1808,7 +1874,9 @@ export function CustomVideoPlayer({
               <div className="rounded-2xl bg-[#151A24] border border-cyan-400/30 p-3 space-y-2.5">
                 <div className="flex items-start justify-between gap-2">
                   <p className="text-xs text-slate-200 leading-relaxed">
-                    Мобильный браузер не позволяет свернуть встроенный плеер YouTube поверх других приложений. Выберите удобный вариант:
+                    {playerEngine === 'html5'
+                      ? 'Встроенный WebView или мобильный браузер не разрешил кнопку PiP напрямую. Откройте системный экран видео и нажмите «Домой» на телефоне (Android/iOS свернёт видео в окно):'
+                      : 'Мобильный браузер не позволяет свернуть встроенный плеер YouTube поверх других приложений. Выберите удобный вариант:'}
                   </p>
                   <button
                     type="button"
@@ -1820,6 +1888,41 @@ export function CustomVideoPlayer({
                   </button>
                 </div>
                 <div className="flex flex-wrap gap-2">
+                  {playerEngine === 'html5' && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const el = videoRef.current as (HTMLVideoElement & {
+                          webkitEnterFullscreen?: () => void;
+                          webkitRequestFullscreen?: () => Promise<void> | void;
+                        }) | null;
+                        if (!el) return;
+                        try {
+                          if (el.paused) {
+                            userPausedRef.current = false;
+                            void el.play().catch(() => {});
+                          }
+                          if (typeof el.webkitEnterFullscreen === 'function') {
+                            el.webkitEnterFullscreen();
+                          } else if (typeof el.requestFullscreen === 'function') {
+                            await el.requestFullscreen();
+                          } else if (typeof el.webkitRequestFullscreen === 'function') {
+                            await el.webkitRequestFullscreen();
+                          }
+                          setPipHelperVisible(false);
+                          setStreamNotice(
+                            'Нажмите «Домой» (или свайп вверх) в системном полноэкранном плеере, чтобы свернуть видео в окно.'
+                          );
+                        } catch {
+                          setPipError('Не удалось открыть системный плеер в этом окне. Нажмите «Открыть в браузере».');
+                        }
+                        triggerHaptic('light');
+                      }}
+                      className="min-h-[36px] px-3 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold transition-colors"
+                    >
+                      Системный экран (для PiP)
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -1831,31 +1934,29 @@ export function CustomVideoPlayer({
                   >
                     Мини-плеер ClearStream
                   </button>
-                  <a
-                    href={`https://m.youtube.com/watch?v=${encodeURIComponent(
-                      video.videoId
-                    )}&t=${Math.floor(currentTime)}s`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(e) => {
-                      if (playerEngine === 'youtube') {
-                        ytPlayerRef.current?.pauseVideo();
-                      } else {
-                        videoRef.current?.pause();
-                      }
-                      const ytUrl = `https://m.youtube.com/watch?v=${encodeURIComponent(
+                  {playerEngine === 'youtube' && (
+                    <a
+                      href={`https://m.youtube.com/watch?v=${encodeURIComponent(
                         video.videoId
-                      )}&t=${Math.floor(currentTime)}s`;
-                      if (openInExternalBrowser(ytUrl)) {
-                        e.preventDefault();
-                      }
-                      triggerHaptic('light');
-                    }}
-                    className="min-h-[36px] px-3 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-cyan-300 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    <span>Открыть на YouTube (для PiP)</span>
-                  </a>
+                      )}&t=${Math.floor(currentTime)}s`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => {
+                        ytPlayerRef.current?.pauseVideo();
+                        const ytUrl = `https://m.youtube.com/watch?v=${encodeURIComponent(
+                          video.videoId
+                        )}&t=${Math.floor(currentTime)}s`;
+                        if (openInExternalBrowser(ytUrl)) {
+                          e.preventDefault();
+                        }
+                        triggerHaptic('light');
+                      }}
+                      className="min-h-[36px] px-3 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-cyan-300 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>Открыть на YouTube (для PiP)</span>
+                    </a>
+                  )}
                 </div>
               </div>
             )}
@@ -1958,8 +2059,16 @@ export function CustomVideoPlayer({
                   <ExternalLink className="h-3.5 w-3.5 shrink-0" />
                   <span>Открыть в браузере (для PiP и фона)</span>
                 </a>
-                <span className="text-[10px] text-slate-500 text-right">
-                  {playerEngine === 'html5' ? 'Прямой поток' : 'YouTube плеер'}
+                <span
+                  className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${
+                    playerEngine === 'html5'
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/25'
+                      : 'bg-amber-500/15 text-amber-300 border border-amber-500/25'
+                  }`}
+                >
+                  {playerEngine === 'html5'
+                    ? 'Прямой MP4-поток'
+                    : 'YouTube-плеер (без PiP на телефоне)'}
                 </span>
               </div>
             </div>

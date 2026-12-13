@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Loader2, Play, RotateCcw, Search, X } from 'lucide-react';
 import { VideoCategory, VideoItem } from '../types/app';
+import { API_CONFIG } from '../config/api';
 import {
   extractYouTubeVideoId,
   fetchVideoStream,
@@ -99,7 +100,13 @@ export function HomeTab({
   };
 
   const handleCardPlay = async (video: VideoItem, startAt?: number) => {
-    if (video.streamUrl) {
+    const isStaticSample =
+      !video.streamUrl ||
+      video.streamUrl.includes('media.w3.org/') ||
+      video.streamUrl.includes('download.blender.org/') ||
+      video.streamUrl.includes('vjs.zencdn.net/');
+
+    if (video.streamUrl && (API_CONFIG.USE_MOCK_DATA || !isStaticSample)) {
       onPlayVideo(video, startAt);
       return;
     }
