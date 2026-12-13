@@ -357,43 +357,45 @@ export async function fetchVideoStream(
       base.toLowerCase().includes('pinggy') &&
       typeof window !== 'undefined'
     ) {
-      let swActive = Boolean(navigator.serviceWorker?.controller);
-      if (!swActive && 'serviceWorker' in navigator) {
-        try {
-          await Promise.race([
-            new Promise<void>((resolve) => {
-              if (navigator.serviceWorker.controller) {
-                resolve();
-                return;
-              }
-              const onChange = () => {
-                navigator.serviceWorker.removeEventListener('controllerchange', onChange);
-                resolve();
-              };
-              navigator.serviceWorker.addEventListener('controllerchange', onChange);
-              navigator.serviceWorker.ready.then(() => {
-                if (navigator.serviceWorker.controller) resolve();
-              }).catch(() => {});
-            }),
-            new Promise<void>((resolve) => window.setTimeout(resolve, 1200)),
-          ]);
-          swActive = Boolean(navigator.serviceWorker.controller);
-        } catch {
-          swActive = false;
-        }
-      }
-
-      if (swActive) {
-        resolvedStreamUrl = `/__tunnel_proxy__?base=${encodeURIComponent(
-          base
-        )}&v=${encodeURIComponent(resolvedId)}`;
-      } else if (
+      if (
         window.location.hostname.endsWith('.workers.dev') ||
         window.location.hostname.endsWith('.pages.dev')
       ) {
         resolvedStreamUrl = `/api/tunnel-proxy?base=${encodeURIComponent(
           base
         )}&v=${encodeURIComponent(resolvedId)}`;
+      } else {
+        let swActive = Boolean(navigator.serviceWorker?.controller);
+        if (!swActive && 'serviceWorker' in navigator) {
+          try {
+            await Promise.race([
+              new Promise<void>((resolve) => {
+                if (navigator.serviceWorker.controller) {
+                  resolve();
+                  return;
+                }
+                const onChange = () => {
+                  navigator.serviceWorker.removeEventListener('controllerchange', onChange);
+                  resolve();
+                };
+                navigator.serviceWorker.addEventListener('controllerchange', onChange);
+                navigator.serviceWorker.ready.then(() => {
+                  if (navigator.serviceWorker.controller) resolve();
+                }).catch(() => {});
+              }),
+              new Promise<void>((resolve) => window.setTimeout(resolve, 1200)),
+            ]);
+            swActive = Boolean(navigator.serviceWorker.controller);
+          } catch {
+            swActive = false;
+          }
+        }
+
+        if (swActive) {
+          resolvedStreamUrl = `/__tunnel_proxy__?base=${encodeURIComponent(
+            base
+          )}&v=${encodeURIComponent(resolvedId)}`;
+        }
       }
     }
 

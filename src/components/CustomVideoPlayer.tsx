@@ -310,10 +310,13 @@ export function CustomVideoPlayer({
   );
 
   const handleHtml5StreamFailure = useCallback(
-    (reason: string) => {
+    (reason: string, mediaError?: { code?: number; message?: string } | null) => {
       if (!video) return;
 
       const failedUrl = activeStreamUrl;
+      const errTag = mediaError?.code
+        ? ` [MediaError ${mediaError.code}${mediaError.message ? `: ${mediaError.message}` : ''}]`
+        : '';
 
       // If this is a real searched/linked YouTube video (not an open demo MP4),
       // switch to the YouTube IFrame engine for the EXACT same videoId instead of playing an unrelated clip.
@@ -325,8 +328,8 @@ export function CustomVideoPlayer({
         setShowControls(true);
         setStreamNotice(
           !API_CONFIG.USE_MOCK_DATA
-            ? 'Не удалось получить прямой MP4-поток от сервера — включён резервный YouTube-плеер (в нём на телефоне недоступны PiP и фон).'
-            : 'Прямой поток YouTube недоступен без сервера — включён YouTube-плеер со SponsorBlock.'
+            ? `Не удалось получить прямой MP4-поток от сервера${errTag} — включён резервный YouTube-плеер.`
+            : `Прямой поток YouTube недоступен без сервера${errTag} — включён YouTube-плеер со SponsorBlock.`
         );
 
         // Probe failed stream URL briefly to surface exact cause (e.g., 502 yt-dlp error, HTML interstitial, or codec)
@@ -350,7 +353,7 @@ export function CustomVideoPlayer({
                   // ignore non-json
                 }
                 setStreamNotice(
-                  `Сервер потоков вернул ошибку (${detail}) — включён резервный YouTube-плеер.`
+                  `Сервер потоков вернул ошибку (${detail})${errTag} — включён резервный YouTube-плеер.`
                 );
               } else if (ct.includes('text/html')) {
                 setStreamNotice(
@@ -358,13 +361,13 @@ export function CustomVideoPlayer({
                 );
               } else {
                 setStreamNotice(
-                  `Поток ответил (${res.status}, ${ct || 'unknown'}), но браузер не смог его воспроизвести — включён YouTube-плеер.`
+                  `Поток ответил (${res.status}, ${ct || 'unknown'})${errTag}, но браузер не смог его воспроизвести — включён YouTube-плеер.`
                 );
               }
             })
             .catch(() => {
               setStreamNotice(
-                'Сервер потоков не отвечает (проверьте ПК и туннель в Настройках) — включён резервный YouTube-плеер.'
+                `Сервер потоков не отвечает${errTag} — проверьте ПК и туннель в Настройках.`
               );
             });
         }
@@ -1525,9 +1528,11 @@ export function CustomVideoPlayer({
                   hasStreamLoadedRef.current = true;
                   setIsBuffering(false);
                 }}
-                onError={() => {
+                onError={(e) => {
+                  const err = e.currentTarget.error;
                   handleHtml5StreamFailure(
-                    'Запущен встроенный плеер для выбранного ролика со SponsorBlock.'
+                    'Запущен встроенный плеер для выбранного ролика со SponsorBlock.',
+                    err ? { code: err.code, message: err.message } : null
                   );
                 }}
                 onEnded={handleVideoEnded}

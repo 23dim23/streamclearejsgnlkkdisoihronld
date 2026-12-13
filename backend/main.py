@@ -181,6 +181,19 @@ def _extract_stream_sync(video_id: str) -> dict[str, Any]:
         },
     ]
 
+    def _is_progressive_mp4(f: dict[str, Any]) -> bool:
+        proto = str(f.get("protocol") or "").lower()
+        if "m3u8" in proto or "dash" in proto:
+            return False
+        url = str(f.get("url") or "")
+        if not url or ".m3u8" in url.lower():
+            return False
+        return (
+            f.get("vcodec") not in (None, "none")
+            and f.get("acodec") not in (None, "none")
+            and is_allowed_googlevideo_url(url)
+        )
+
     info: dict[str, Any] | None = None
     last_error: Exception | None = None
     for opts in attempts:
@@ -188,15 +201,15 @@ def _extract_stream_sync(video_id: str) -> dict[str, Any]:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 candidate = ydl.extract_info(watch_url, download=False)
             if candidate:
-                has_direct = bool(candidate.get("url")) and is_allowed_googlevideo_url(
-                    str(candidate.get("url"))
+                direct_proto = str(candidate.get("protocol") or "").lower()
+                has_direct = (
+                    bool(candidate.get("url"))
+                    and "m3u8" not in direct_proto
+                    and ".m3u8" not in str(candidate.get("url")).lower()
+                    and is_allowed_googlevideo_url(str(candidate.get("url")))
                 )
                 has_prog = any(
-                    f.get("url")
-                    and f.get("vcodec") not in (None, "none")
-                    and f.get("acodec") not in (None, "none")
-                    and is_allowed_googlevideo_url(str(f.get("url")))
-                    for f in (candidate.get("formats") or [])
+                    _is_progressive_mp4(f) for f in (candidate.get("formats") or [])
                 )
                 if has_direct or has_prog:
                     info = candidate
@@ -207,27 +220,45 @@ def _extract_stream_sync(video_id: str) -> dict[str, Any]:
     if not info:
         raise RuntimeError(str(last_error or "yt-dlp не смог получить прямой MP4 (установите Deno/Node.js и обновите yt-dlp[default])"))
 
-    upstream_url = str(info.get("url") or "")
-    if not upstream_url or not is_allowed_googlevideo_url(upstream_url):
-        formats = info.get("formats") or []
-        progressive = [
-            f
-            for f in formats
-            if f.get("url")
-            and f.get("vcodec") not in (None, "none")
-            and f.get("acodec") not in (None, "none")
-            and is_allowed_googlevideo_url(str(f.get("url")))
-        ]
-        mp4_progressive = [f for f in progressive if f.get("ext") == "mp4"]
-        chosen = (mp4_progressive or progressive)[-1] if (mp4_progressive or progressive) else None
-        if not chosen:
-            raise RuntimeError("Не найден совместимый MP4-поток (audio+video)")
+    formats = info.get("formats") or []
+    progressive = [f for f in formats if _is_progressive_mp4(f)]
+
+    if progressive:
+        def _fmt_score(f: dict[str, Any]) -> tuple[int, int, int, int]:
+            ext_score = 1 if f.get("ext") == "mp4" else 0
+            vcodec = str(f.get("vcodec") or "").lower()
+            acodec = str(f.get("acodec") or "").lower()
+            h264_score = 1 if vcodec.startswith("avc") else 0
+            aac_score = 1 if acodec.startswith("mp4a") else 0
+            height = int(f.get("height") or 0)
+            height_cap = height if height <= 1080 else 0
+            return (ext_score, h264_score, aac_score, height_cap)
+
+        chosen = max(progressive, key=_fmt_score)
         upstream_url = str(chosen["url"])
         http_headers = chosen.get("http_headers") or info.get("http_headers") or {}
         mime_type = "video/mp4" if chosen.get("ext") == "mp4" else "video/webm"
+        print(
+            f"[ClearStream] {video_id} -> format={chosen.get('format_id')} "
+            f"ext={chosen.get('ext')} vcodec={chosen.get('vcodec')} acodec={chosen.get('acodec')} "
+            f"res={chosen.get('height')}p"
+        )
     else:
+        upstream_url = str(info.get("url") or "")
+        direct_proto = str(info.get("protocol") or "").lower()
+        if (
+            not upstream_url
+            or "m3u8" in direct_proto
+            or ".m3u8" in upstream_url.lower()
+            or not is_allowed_googlevideo_url(upstream_url)
+        ):
+            raise RuntimeError("Не найден совместимый прогрессивный MP4-поток (audio+video)")
         http_headers = info.get("http_headers") or {}
         mime_type = "video/mp4" if info.get("ext") in (None, "mp4") else "video/webm"
+        print(
+            f"[ClearStream] {video_id} -> direct format={info.get('format_id')} "
+            f"ext={info.get('ext')} vcodec={info.get('vcodec')} acodec={info.get('acodec')}"
+        )
 
     thumbnails = info.get("thumbnails") or []
     best_thumb = (
